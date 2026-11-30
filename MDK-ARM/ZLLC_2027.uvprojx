@@ -606,6 +606,11 @@
               <FilePath>..\User\Algorithm\Src\alg_fsm.cpp</FilePath>
             </File>
             <File>
+              <FileName>alg_ladrc.cpp</FileName>
+              <FileType>8</FileType>
+              <FilePath>..\User\Algorithm\Src\alg_ladrc.cpp</FilePath>
+            </File>
+            <File>
               <FileName>alg_MahonyAHRS.cpp</FileName>
               <FileType>8</FileType>
               <FilePath>..\User\Algorithm\Src\alg_MahonyAHRS.cpp</FilePath>
