@@ -21,23 +21,12 @@ extern "C" {
 
 #define FREERTOS_UART_RX_MAX_LEN        128U
 #define FREERTOS_USB_RX_MAX_LEN         48U
-/* CAN/UART/USB 三条来源共用这条队列，深度按最坏突发留余量。 */
+/* UART/USB 共用这条队列；普通 CAN/FD 均在接收中断直接回调。 */
 #define FREERTOS_CONTROL_RX_QUEUE_LEN   128U
 /* 每周期最多处理 64 条，后到消息留到下个周期。 */
 #define FREERTOS_CONTROL_RX_BUDGET      64U
 #define FREERTOS_ALIVE_PERIOD_MS        1U
 #define FREERTOS_MODULE_ALIVE_PERIOD_MS 50U
-
-typedef struct
-{
-    uint8_t can_instance;
-#if PERFORMANCE_TEST_ENABLE
-    uint32_t rx_cycle;                 /**< 本帧 ISR 采集的测试用 DWT 周期。 */
-#endif
-    FDCAN_RxHeaderTypeDef header;
-    uint32_t generation;              /**< 每路 FD 接收代次；总线恢复后旧消息不再分发。 */
-    uint8_t data[64];                 /**< FD 整帧副本；经典 CAN 仍在 ISR 直接解析。 */
-} FreeRTOS_CAN_RxMsg_t;
 
 typedef struct
 {
@@ -57,8 +46,7 @@ typedef struct
 
 typedef enum
 {
-    FREERTOS_CONTROL_INPUT_CAN,
-    FREERTOS_CONTROL_INPUT_UART,
+    FREERTOS_CONTROL_INPUT_UART = 1,
     FREERTOS_CONTROL_INPUT_USB
 } FreeRTOS_Control_InputType_t;
 
@@ -68,7 +56,6 @@ typedef struct
     FreeRTOS_Control_InputType_t type;
     union
     {
-        FreeRTOS_CAN_RxMsg_t can;
         FreeRTOS_UART_RxMsg_t uart;
         FreeRTOS_USB_RxMsg_t usb;
     } payload;

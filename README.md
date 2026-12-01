@@ -60,7 +60,7 @@ CAN/FreeRTOS 头文件已加入三套工程树，`Validation` 分组包含通用
 对比时需保留三个事实：
 
 - 原 TIM4/TIM5 的实际配置也是 1ms，不能因 `Task_100us_Fast` 的历史名称，把本次改造描述为从 100µs 改到 1ms。
-- 普通 CAN 仍在 ISR 直接解析（为了减少延迟）；新增 CAN FD 复制整帧入控制输入队列，在 Control 任务解析。USB 上位机解析尚未接通。
+- 普通 CAN 与 CAN FD 均在接收 ISR 内直接解析，分别使用独立回调，减少板间通信调度延迟。USB 上位机解析尚未接通。
 - 上赛季已有错误恢复但不全，当前改进在于恢复的上下文、统一入口、失败处理和诊断。
 
 原裸机框架调度直观、运行开销低、分层接口清楚，这些优点应继续保留。后续新增功能优先复用现有设备接口和任务，不必为每个设备都新建任务。
@@ -120,7 +120,7 @@ flowchart LR
     I[IMU 任务] -->|最新完整快照| IQ[IMU 快照队列]
     IQ --> C
     K[CAN ISR] -->|普通 CAN 直接解析| D[设备反馈和业务状态]
-    K -->|CAN FD 完整副本| Q
+    K -->|CAN FD 独立回调| D
     D --> C
     C -->|目标和控制计算| M[底盘 / 云台 / 发射机构]
     C -->|UI 快照| B[Background 任务]
@@ -130,7 +130,7 @@ flowchart LR
 | 数据 | 当前交接约定 |
 | --- | --- |
 | UART DMA 缓冲 | ISR 复制消息；控制任务解析消息副本，不写回仍由 DMA 使用的接收数组 |
-| 控制输入队列 | 深度 128，每轮最多处理 64 条；ISR 投递不阻塞，满队列记录丢弃 |
+| 控制输入队列 | 仅 UART/USB，深度 128，每轮最多处理 64 条；ISR 投递不阻塞，满队列记录丢弃 |
 | IMU 计算态 | IMU 任务独占 `INS` / EKF 工作态，通过快照发布 |
 | IMU 消费态 | 控制任务应用 `Published_INS`；业务 getter 读取消费副本 |
 | UI 数据 | 控制任务发布快照，后台使用自己的副本 |
@@ -150,7 +150,7 @@ GIMBAL 的上位机角度入口是 CAN1 标准 ID `0xA1`。前 6 字节为小端
 
 三路 FDCAN 均支持经典帧和最长 64 字节 FD 帧，速率固定为 1 Mbps，关闭 BRS（帧内速率切换）。原有 `CAN_Init()`、8 字节收发缓冲区、普通 CAN 回调和周期发送逻辑保持原接口。FD 功能不默认发送任何新报文，载荷、标准标识符及发送周期由用户决定。
 
-`CAN_Send_Data(hcan, id, data, length)` 根据 `length` 自动选帧：0～8 字节发送普通 CAN，9～64 字节发送 CAN FD；超过 64 字节、标准标识符超过 `0x7FF` 或非零长度对应空指针时返回 `HAL_ERROR`。FD 非标准帧长向上补齐到 12/16/20/24/32/48/64 字节，尾部补零，例如 56 字节发送为 64 字节；不插入协议头或有效长度字段。接收端只能得知总线实际长度，原始有效长度如有需要须由用户协议表达。
+`CAN_Send_Data(hcan, id, data, length)` 根据 `length` 自动选帧：0～8 字节发送普通 CAN；9～64 字节仅在 `config.h` 中对应的 `ENABLE_CAN1_FD`、`ENABLE_CAN2_FD` 或 `ENABLE_CAN3_FD` 为 1 时允许发送 CAN FD。开关为 0 时拒绝该路长度大于 8 的发送，返回 `HAL_ERROR` 并增加对应 `CANx_IO_Diagnostics.Tx_Invalid`，不截断、不拆包；普通 CAN 不受影响。目前三个开关均为 0，修改后重新编译下载生效。这些开关控制发送权限，接收分发及外设 FD 配置沿用现有逻辑。超过 64 字节、标准标识符超过 `0x7FF` 或非零长度对应空指针时也返回 `HAL_ERROR`。FD 非标准帧长向上补齐到 12/16/20/24/32/48/64 字节，尾部补零，例如 56 字节发送为 64 字节；不插入协议头或有效长度字段。接收端只能得知总线实际长度，原始有效长度如有需要须由用户协议表达。
 
 以下代码是用户接入示例，不会由框架自动运行。`0x300` 只是示例标识符，需要用户自行选择；发送数组中的全部 64 字节均可自行填写：
 
@@ -163,7 +163,7 @@ void User_CANFD_Callback(Struct_CANFD_Rx_Buffer *frame)
 {
     if (frame->Header.Identifier != User_CANFD_ID || frame->Length != 64U) { return; }
     memcpy(User_CANFD_Rx, frame->Data, sizeof(User_CANFD_Rx));
-    // 在 Control 任务处理自己的协议；禁止延时或等待，frame 指针不能保留。
+    // 在接收 ISR 中短时处理协议；禁止等待/延时，frame 指针不能保留。
 }
 
 // 在 Task_Init 中 CAN_Init(&hfdcan2, 原有普通CAN回调) 之后、FreeRTOS_Start 之前注册：
@@ -178,11 +178,13 @@ uint8_t User_Send_CANFD(void)
 
 `CAN_Register_FD_Callback()` 仅支持调度器启动前注册，传入 `NULL` 表示不接收 FD；运行中注册返回 `HAL_BUSY`。未注册 FD 回调不影响普通 CAN。接收根据帧头格式分流，即使 FD 帧只有 8 字节，也只调用 FD 回调。`frame->Length` 是解码后的实际字节数，`frame->Header.DataLength` 保持 HAL 的 DLC（数据长度编码），64 字节的 DLC 是 15，不能用它直接作为复制长度。
 
-普通 CAN 仍在中断直接回调；FD 使用现有 Control 输入队列及每轮 64 条消息的处理预算，不增加任务。回调应短时完成，不保留临时帧指针；若其他任务使用用户接收数组，需要用户定义快照或同步机制。队列深度不变，FD 消息仍小于原 UART 消息，未增大共享队列的单项容量。
+普通 CAN 与 FD 均在 FDCAN 接收中断中直接回调，不经过 Control 输入队列，不等待下一轮 1 ms 任务，也不受每轮 64 条队列处理预算限制；UART/USB 队列保留。FD 回调与普通 CAN 回调独立，业务注册接口不变。回调必须短时完成，禁止等待、延时及普通任务专用的 RTOS API；如调用 RTOS，只能使用允许在当前中断优先级调用的 FromISR API。不保留临时帧指针；与任务共享接收数组时，用短临界区或完整快照交接。
 
 发送函数不等待 FIFO、不自动重试：`HAL_OK` 只表示已提交外设队列，`HAL_BUSY` 表示 FIFO 满、未启动或正在恢复，其他错误返回 HAL 对应状态。发送前驱动复制完整载荷，返回后不再引用发送数组；但调用期间数组必须保持稳定。多任务发送的 FIFO 提交使用保存中断状态的短临界区，故障重初始化和用户回调不在该临界区执行。
 
-接收中断有界处理本次已有消息，检查 HAL 返回值，普通 CAN 短帧尾部清零。队列未就绪、队列满、未注册回调及异常帧均安全丢弃。每路 `CAN1/2/3_IO_Diagnostics` 记录经典/FD 收发、发送忙、读失败、FIFO 满/丢失事件、软件队列丢弃等；FIFO 事件可能合并，不能当作精确丢帧数。Bus-Off/严重 RAM 错误沿用任务恢复，恢复时使本路旧 FD 队列消息失效，不清空共用的 UART/USB 队列。
+接收中断有界处理本次已有消息，最多处理对应硬件 FIFO 容量，不因持续来包无限循环。检查 HAL 返回值；经典 CAN 的 DLC=9～15 是合法的 8 字节帧，按 8 字节复制，不再判无效或溢出 8 字节缓冲区。经典遥控帧在软件层按合法帧交给普通回调，数据数组清零、保留原始帧头；硬件过滤策略保持原配置。普通短数据帧尾部清零。FD 按 DLC 解码为 0～64 字节；未知格式、越界 DLC、未知帧类型或 FD 遥控组合仍判无效。
+
+未注册回调、HAL 读取失败、异常帧以及恢复中/Bus-Off 的 FD 包均计入丢弃诊断，不等待或重试解析。每路 `CAN1/2/3_IO_Diagnostics` 记录经典/FD 收发、发送忙、读失败及 FIFO 满/丢失事件；移除不再使用的 `Rx_Queue_Full`、`Rx_Queue_Not_Ready` 字段，`Rx_Stale` 现表示恢复中/Bus-Off 丢弃的 FD 包。FIFO 事件可能合并，不能当作精确丢帧数。Bus-Off/严重 RAM 错误仍由任务恢复，不在接收中断重启外设，也不清空 UART/USB 队列。
 
 ### 27 赛季裁判系统通信协议
 
@@ -278,7 +280,7 @@ PERF_STOP(Example_Timing);
 
 - `START/STOP` 放在同一作用域，中间不能提前 `return`；不要直接放在无花括号的 `if` 下。
 - 每个统计对象只由一个任务或一种中断更新；不同任务、递归或嵌套 IRQ 使用不同对象。
-- `PERF_EVENT_AT(object, cycle)` 使用 ISR 保存的时间戳，避免任务批量解析制造假频率；普通 CAN 在实际解析的 ISR 内采样，UART/FD 任务回调可通过 `FreeRTOS_GetRxCycle()` 取得本帧 ISR 时间戳。
+- `PERF_EVENT_AT(object, cycle)` 使用 ISR 保存的时间戳，避免任务批量解析制造假频率；普通 CAN/FD 在实际解析的 ISR 内采样，UART 任务回调可通过 `FreeRTOS_GetRxCycle()` 取得本帧 ISR 时间戳。
 - 关闭宏后，宏参数也不求值，不能把必须执行的业务操作放入统计宏参数。
 - 耗时包含抢占，外层测量包含内层统计开销；单段计时需小于约 8.95 秒。
 
@@ -338,7 +340,7 @@ CAN3_Recovery_Diagnostics
 
 UART 看错误次数、`Recovery_Count`、`Restart_Failures`、最近错误和收发待恢复标志；CAN 看 `BusOff_Events`、重启尝试/成功/失败及 `Recovery_Pending`。CAN 的重启成功计数只表示 HAL 接受重启。恢复对象包含功能状态，调试时不要整体清零；它们不受性能宏裁剪。
 
-`ulUART_RxDropped` 覆盖 UART 入队/分帧等丢弃；`ulCAN_RxDropped` 汇总 CAN 读取/格式检查、FD 入队及恢复代次检查中的丢弃，并累计 FIFO 丢失事件，不能当作物理总线精确丢帧数。具体原因看各路 `CAN*_IO_Diagnostics`。
+`ulUART_RxDropped` 覆盖 UART 入队/分帧等丢弃；`ulCAN_RxDropped` 汇总 CAN 读取/格式检查、无回调、恢复中 FD 丢弃及 FIFO 丢失事件，不再包含软件接收队列丢弃，不能当作物理总线精确丢帧数。具体原因看各路 `CAN*_IO_Diagnostics`。
 
 ## 后续开发与书写规范
 
@@ -409,7 +411,7 @@ void Set_Target_Yaw(float target_yaw_deg);
 | --- | --- |
 | 构建一致性 | 三个 `ZLLC_2027` 入口已共用源码和链接脚本；继续区分底盘/云台、旧 Sentry 与各输出目录的产物，避免宏、map 和烧录文件不对应 |
 | 静态检查跟进 | 已登记 Alive 任务和 CAN 动态 IRQ 恢复入口；新增中断/任务时同步扩展审计 |
-| CAN 接收完整性 | 已加入读取失败处理、FIFO 有界排空及 FD 队列丢弃诊断；上板测量高负载下丢帧与最坏 ISR/Control 耗时 |
+| CAN 接收完整性 | 已加入读取失败处理、FIFO 有界排空及 CAN/FD 中断直调，修正经典 DLC=9～15 的合法性；上板测量高负载下丢帧与最坏 ISR 耗时 |
 | 共享状态收敛 | 进一步明确 CAN ISR、Control、Alive 对同一对象的写入边界，按实测延迟决定是否采用统一消息或快照 |
 | USB 接口 | 确认是否需要作为有效上位机入口，再补齐协议、边界检查、分派和在线监控 |
 | 运行验证 | 覆盖启动、模式切换、通信高峰、失联重连和错误恢复，记录最坏耗时与历史最小余量 |

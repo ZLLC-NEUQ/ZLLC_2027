@@ -345,14 +345,12 @@ def audit(root):
     routes |= {uart + "_IRQn" for uart in UARTS}
     routes |= {DMA_STREAMS[channel] + "_IRQn" for channel in DMA_STREAMS if channel.endswith("_RX") and not channel.startswith("SPI")}
     require(all(minimum <= settings[irq] <= kernel for irq in routes), "FromISR route exceeds the syscall ceiling")
-    allowed_sites = {"User/Driver/Src/drv_can.cpp": {"CAN_Rx_EnqueueFromISR", "HAL_FDCAN_RxFifo0Callback", "HAL_FDCAN_RxFifo1Callback"},
-                     "User/Driver/Src/drv_uart.cpp": {"UART_Rx_EnqueueFromISR", "HAL_UARTEx_RxEventCallback"},
+    allowed_sites = {"User/Driver/Src/drv_uart.cpp": {"UART_Rx_EnqueueFromISR", "HAL_UARTEx_RxEventCallback"},
                      "User/Task/Src/freertos_tasks.cpp": {"FreeRTOS_SubmitUSBFromISR"},
                      "USB_DEVICE/App/usbd_cdc_if.c": {"CDC_Receive_HS"}}
     # Presence checks name the reviewed API and owner instead of assuming a
-    # total count: some CAN/USB queue helpers currently have no live callers.
+    # total count. CAN/FD now call users directly in the receive IRQ, without a queue helper.
     required_sites = {
-        ("User/Driver/Src/drv_can.cpp", "CAN_Rx_EnqueueFromISR", "xQueueSendFromISR"),
         ("User/Driver/Src/drv_uart.cpp", "UART_Rx_EnqueueFromISR", "xQueueSendFromISR"),
         ("User/Driver/Src/drv_uart.cpp", "HAL_UARTEx_RxEventCallback", "portYIELD_FROM_ISR"),
         ("User/Task/Src/freertos_tasks.cpp", "FreeRTOS_SubmitUSBFromISR", "xQueueSendFromISR"),
@@ -369,7 +367,7 @@ def audit(root):
     require(required_sites <= observed_sites,
             "Required FromISR owner/API sites are missing: " + str(sorted(required_sites - observed_sites)))
 
-    # FD/UART 使用控制输入队列；经典 CAN 仍在 ISR 解析。Alive 是已有独立任务。
+    # UART/USB 使用控制输入队列；普通 CAN/FD 均在 ISR 解析。Alive 是已有独立任务。
     task_roles = ["IMU", "CONTROL", "TIMER", "ALIVE", "BACKGROUND"]
     task_values = [macros.macro("ROBOT_TASK_PRIORITY_" + role) for role in task_roles]
     task_max = macros.macro("configMAX_PRIORITIES")

@@ -14,6 +14,7 @@
 #include "drv_can.h"
 #include "main.h"
 #include "freertos_tasks.h"
+#include "config.h"
 /* Private macros ------------------------------------------------------------*/
 
 /* Private types -------------------------------------------------------------*/
@@ -148,8 +149,7 @@ static void CAN_Recover_One(Struct_CAN_Recovery_State *recovery)
     const IRQn_Type irqn = CAN_Get_IRQn(hcan);
     const uint32_t irq_enabled = NVIC_GetEnableIRQ(irqn);
     HAL_NVIC_DisableIRQ(irqn);
-    /* 不清空 UART/USB 共用队列；只使本路旧 FD 消息失效。 */
-    recovery->Object->FD_Rx_Generation++;
+    /* 仅清理本路硬件 FIFO；CAN/FD 不使用 UART/USB 的任务队列。 */
 
     HAL_StatusTypeDef status = HAL_OK;
     if (hcan->State == HAL_FDCAN_STATE_BUSY)
@@ -400,7 +400,6 @@ void CAN_Init(FDCAN_HandleTypeDef *hcan, CAN_Call_Back Callback_Function)
     if (recovery == NULL) { return; }
     recovery->Object->CAN_Handler = hcan;
     recovery->Object->Callback_Function = Callback_Function;
-    recovery->Object->FD_Rx_Generation++;
 
     HAL_StatusTypeDef status = CAN_Configure_Reception(hcan);
     if (status == HAL_OK) { status = HAL_FDCAN_Start(hcan); }
@@ -421,47 +420,12 @@ HAL_StatusTypeDef CAN_Register_FD_Callback(FDCAN_HandleTypeDef *hcan, CANFD_Call
     {
         return HAL_ERROR;
     }
-    /* 明确限制为启动注册，避免 Control 正在调用旧回调时更换其所有者。 */
+    /* 保留启动期注册约束；FD 回调由接收中断直接调用。 */
     if (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED) { return HAL_BUSY; }
     const uint32_t mask = CAN_Lock();
     recovery->Object->FD_Callback_Function = Callback_Function;
-    recovery->Object->FD_Rx_Generation++;
     CAN_Unlock(mask);
     return HAL_OK;
-}
-
-void CANFD_Dispatch_Rx(uint8_t CAN_Instance, const FDCAN_RxHeaderTypeDef *Header,
-                       const uint8_t *Data, uint32_t Generation)
-{
-    if (CAN_Instance < 1U || CAN_Instance > 3U) { return; }
-    Struct_CAN_Recovery_State *recovery = &CAN_Recovery_States[CAN_Instance - 1U];
-    if (__get_IPSR() != 0U || Header == NULL || Data == NULL || Header->FDFormat != FDCAN_FD_CAN ||
-        Header->RxFrameType != FDCAN_DATA_FRAME || Header->DataLength > FDCAN_DLC_BYTES_64)
-    {
-        const uint32_t mask = CAN_Lock();
-        recovery->IO->Rx_Invalid++;
-        ulCAN_RxDropped++;
-        CAN_Unlock(mask);
-        return;
-    }
-    const uint32_t mask = CAN_Lock();
-    FDCAN_HandleTypeDef *hcan = recovery->Object->CAN_Handler;
-    CANFD_Call_Back callback = recovery->Object->FD_Callback_Function;
-    const bool stale = (hcan == NULL || Generation != recovery->Object->FD_Rx_Generation ||
-                        recovery->Diagnostics->Recovery_Pending != 0U ||
-                        (hcan->Instance->PSR & FDCAN_PSR_BO) != 0U);
-    if (stale) { recovery->IO->Rx_Stale++; }
-    else if (callback == NULL) { recovery->IO->Rx_No_Callback++; }
-    if (stale || callback == NULL) { ulCAN_RxDropped++; }
-    CAN_Unlock(mask);
-    if (stale || callback == NULL) { return; }
-
-    Struct_CANFD_Rx_Buffer frame = {};
-    frame.Header = *Header;
-    frame.Length = CAN_DLC_TO_BYTES[Header->DataLength];
-    memcpy(frame.Data, Data, frame.Length);
-    /* 回调不持锁；允许从回调发送，但不得等待、延时或保留 frame 指针。 */
-    callback(&frame);
 }
 
 /**
@@ -477,7 +441,12 @@ uint8_t CAN_Send_Data(FDCAN_HandleTypeDef *hcan, uint16_t ID, uint8_t *Data, uin
 {
     Struct_CAN_Recovery_State *recovery = CAN_Get_Recovery_State(hcan);
     if (recovery == NULL) { return HAL_ERROR; }
-    if (ID > 0x7FFU || Length > 64U || (Length != 0U && Data == NULL))
+    const bool fd_enabled =
+        (hcan->Instance == FDCAN1 && ENABLE_CAN1_FD == 1) ||
+        (hcan->Instance == FDCAN2 && ENABLE_CAN2_FD == 1) ||
+        (hcan->Instance == FDCAN3 && ENABLE_CAN3_FD == 1);
+    if (ID > 0x7FFU || Length > 64U || (Length != 0U && Data == NULL) ||
+        (Length > 8U && !fd_enabled))
     {
         const uint32_t mask = CAN_Lock();
         recovery->IO->Tx_Invalid++;
@@ -629,9 +598,8 @@ void TIM_CAN_PeriodElapsedCallback()
 
 }
 
-/** @brief 有界排空本次 IRQ 已有消息：经典 CAN 原地回调，FD 完整副本入队。 */
-static void CAN_Rx_EnqueueFromISR(FDCAN_HandleTypeDef *hcan, uint32_t fifo,
-                                  uint32_t fifo_its, BaseType_t *higher_priority_woken)
+/** @brief 有界排空本次 IRQ 已有消息；普通 CAN/FD 分别直接回调，不经过任务队列。 */
+static void CAN_Rx_DispatchFromISR(FDCAN_HandleTypeDef *hcan, uint32_t fifo, uint32_t fifo_its)
 {
     Struct_CAN_Recovery_State *recovery = CAN_Get_Recovery_State(hcan);
     if (recovery == NULL) { return; }
@@ -650,26 +618,23 @@ static void CAN_Rx_EnqueueFromISR(FDCAN_HandleTypeDef *hcan, uint32_t fifo,
     if (remaining > capacity) { remaining = capacity; }
     while (remaining-- > 0U)
     {
-        FreeRTOS_Control_RxMsg_t msg = {};
-        FreeRTOS_CAN_RxMsg_t *frame = &msg.payload.can;
-        msg.type = FREERTOS_CONTROL_INPUT_CAN;
-        frame->can_instance = (uint8_t)(recovery - CAN_Recovery_States + 1U);
-        frame->generation = recovery->Object->FD_Rx_Generation;
+        Struct_CANFD_Rx_Buffer frame = {};
 #if PERFORMANCE_TEST_ENABLE
-        frame->rx_cycle = DWT->CYCCNT;
+        const uint32_t rx_cycle = DWT->CYCCNT;
 #endif
-        /* HAL 根据 DLC 直接复制数据，目标必须从一开始就有 64 字节容量。 */
-        if (HAL_FDCAN_GetRxMessage(hcan, fifo, &frame->header, frame->data) != HAL_OK)
+        // HAL 按 DLC 表复制，即使是经典 CAN 的 DLC=15，也必须提供 64 字节临时空间。
+        if (HAL_FDCAN_GetRxMessage(hcan, fifo, &frame.Header, frame.Data) != HAL_OK)
         {
             recovery->IO->Rx_Read_Errors++;
             ulCAN_RxDropped++;
             break; // 避免在同一条无法读取的 FIFO 元素上忙等
         }
-        const FDCAN_RxHeaderTypeDef *header = &frame->header;
+        const FDCAN_RxHeaderTypeDef *header = &frame.Header;
         if (header->DataLength > FDCAN_DLC_BYTES_64 ||
-            header->RxFrameType != FDCAN_DATA_FRAME ||
+            (header->IdType != FDCAN_STANDARD_ID && header->IdType != FDCAN_EXTENDED_ID) ||
+            (header->RxFrameType != FDCAN_DATA_FRAME && header->RxFrameType != FDCAN_REMOTE_FRAME) ||
             (header->FDFormat != FDCAN_CLASSIC_CAN && header->FDFormat != FDCAN_FD_CAN) ||
-            (header->FDFormat == FDCAN_CLASSIC_CAN && header->DataLength > FDCAN_DLC_BYTES_8))
+            (header->FDFormat == FDCAN_FD_CAN && header->RxFrameType == FDCAN_REMOTE_FRAME))
         {
             recovery->IO->Rx_Invalid++;
             ulCAN_RxDropped++;
@@ -681,9 +646,15 @@ static void CAN_Rx_EnqueueFromISR(FDCAN_HandleTypeDef *hcan, uint32_t fifo,
             Struct_CAN_Rx_Buffer *buffer = &recovery->Object->Rx_Buffer;
             buffer->Header = *header;
             memset(buffer->Data, 0, sizeof(buffer->Data));
-            memcpy(buffer->Data, frame->data, CAN_DLC_TO_BYTES[header->DataLength]);
+            // 经典 CAN 的 DLC=9..15 合法，实际仍为 8 字节；遥控帧没有数据载荷。
+            if (header->RxFrameType == FDCAN_DATA_FRAME)
+            {
+                const uint32_t length = header->DataLength > FDCAN_DLC_BYTES_8
+                    ? 8U : CAN_DLC_TO_BYTES[header->DataLength];
+                memcpy(buffer->Data, frame.Data, length);
+            }
 #if PERFORMANCE_TEST_ENABLE
-            buffer->Rx_Cycle = frame->rx_cycle;
+            buffer->Rx_Cycle = rx_cycle;
 #endif
             if (recovery->Object->Callback_Function != NULL)
             {
@@ -707,31 +678,23 @@ static void CAN_Rx_EnqueueFromISR(FDCAN_HandleTypeDef *hcan, uint32_t fifo,
             recovery->IO->Rx_No_Callback++;
             ulCAN_RxDropped++;
         }
-        else if (xQueue_Control_Rx == NULL || xTaskGetSchedulerState() == taskSCHEDULER_NOT_STARTED)
+        else
         {
-            recovery->IO->Rx_Queue_Not_Ready++;
-            ulCAN_RxDropped++;
-        }
-        else if (xQueueSendFromISR(xQueue_Control_Rx, &msg, higher_priority_woken) != pdPASS)
-        {
-            recovery->IO->Rx_Queue_Full++;
-            ulCAN_RxDropped++;
+            frame.Length = CAN_DLC_TO_BYTES[header->DataLength];
+            // ISR 中无锁直接调用；用户必须短时完成，不等待、不延时、不保存临时帧指针。
+            recovery->Object->FD_Callback_Function(&frame);
         }
     }
 }
 
 void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hcan, uint32_t RxFifo0ITs)
 {
-    BaseType_t higher_priority_woken = pdFALSE;
-    CAN_Rx_EnqueueFromISR(hcan, FDCAN_RX_FIFO0, RxFifo0ITs, &higher_priority_woken);
-    portYIELD_FROM_ISR(higher_priority_woken);
+    CAN_Rx_DispatchFromISR(hcan, FDCAN_RX_FIFO0, RxFifo0ITs);
 }
 
 void HAL_FDCAN_RxFifo1Callback(FDCAN_HandleTypeDef *hcan, uint32_t RxFifo1ITs)
 {
-    BaseType_t higher_priority_woken = pdFALSE;
-    CAN_Rx_EnqueueFromISR(hcan, FDCAN_RX_FIFO1, RxFifo1ITs, &higher_priority_woken);
-    portYIELD_FROM_ISR(higher_priority_woken);
+    CAN_Rx_DispatchFromISR(hcan, FDCAN_RX_FIFO1, RxFifo1ITs);
 }
 
 int ppp=0;

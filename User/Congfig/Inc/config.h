@@ -82,7 +82,11 @@
 /* 兵种/底盘类型选择*/
 #define AGV      //舵轮底盘
 
+// 每路 CAN FD 发送开关：=0禁用FD，=1启用FD
 
+#define ENABLE_CAN1_FD 0
+#define ENABLE_CAN2_FD 0
+#define ENABLE_CAN3_FD 0
 
 /* Exported types ------------------------------------------------------------*/
 
