@@ -68,6 +68,7 @@ virtualFolder:
       files:
         - path: User/Algorithm/Src/alg_filter.cpp
         - path: User/Algorithm/Src/alg_fsm.cpp
+        - path: User/Algorithm/Src/alg_ladrc.cpp
         - path: User/Algorithm/Src/alg_MahonyAHRS.cpp
         - path: User/Algorithm/Src/alg_VQF.cpp
         - path: User/Algorithm/Inc/alg_VQF.h
