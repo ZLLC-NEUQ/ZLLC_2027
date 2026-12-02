@@ -6,13 +6,12 @@
  * @date 2026-10-30 27赛季定稿
  * @copyright ZLLC 2027
  *
- * 接收链：ISR 构造 FreeRTOS_Control_RxMsg_t -> xQueue_Control_Rx -> 控制任务业务回调。
+ * UART/USB 接收链：ISR 副本 -> xQueue_Control_Rx -> 控制任务业务回调；CAN/FD 在 ISR 直接回调。
  * IMU 链：IMU 私有解算区 -> 最新完整快照 -> 控制侧 IMU 副本。
  * 1ms Alive 任务执行遥控状态机，并每 50ms 触发模块在线扫描；板间打包和 UI 快照由控制任务执行。
  */
 #include "freertos_tasks.h"
 #include "tsk_config_and_callback.h"
-#include "drv_can.h"
 #include "drv_uart.h"
 #include "drv_usb.h"
 #include "dvc_imu.h"
@@ -98,27 +97,6 @@ BaseType_t FreeRTOS_SubmitUSBFromISR(const uint8_t *data, uint32_t length,
     return result;
 }
 
-static void FreeRTOS_DispatchCAN(FreeRTOS_CAN_RxMsg_t &message)
-{
-    // Struct_CAN_Manage_Object *object = NULL;
-    // switch (message.can_instance)
-    // {
-    //     case 1: object = &CAN1_Manage_Object; break;
-    //     case 2: object = &CAN2_Manage_Object; break;
-    //     case 3: object = &CAN3_Manage_Object; break;
-    //     default: break;
-    // }
-    // if ((object != NULL) && (object->Callback_Function != NULL))
-    // {
-    //     ulCurrentRxCycle = message.rx_cycle;
-    //     /* CAN 管理接收副本仅由控制任务写；ISR 使用自己的队列消息。 */
-    //     object->Rx_Buffer.Header = message.header;
-    //     memcpy(object->Rx_Buffer.Data, message.data, sizeof(message.data));
-    //     object->Rx_Buffer.Rx_Cycle = message.rx_cycle;
-    //     object->Callback_Function(&object->Rx_Buffer);
-    // }
-}
-
 static void FreeRTOS_DispatchUART(FreeRTOS_UART_RxMsg_t &message)
 {
     Struct_UART_Manage_Object *object = NULL;
@@ -154,9 +132,6 @@ static void FreeRTOS_ProcessControlInputs(void)
     {
         switch (message.type)
         {
-            case FREERTOS_CONTROL_INPUT_CAN:
-                FreeRTOS_DispatchCAN(message.payload.can);  //延迟过大,实际上是直接在ISR中解析了,这里不再解析
-                break;
             case FREERTOS_CONTROL_INPUT_UART:
                 FreeRTOS_DispatchUART(message.payload.uart);
                 break;

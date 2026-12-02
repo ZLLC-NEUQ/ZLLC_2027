@@ -64,6 +64,30 @@ Class_Chariot chariot;
 /* Function prototypes -------------------------------------------------------*/
 
 /**
+ * @brief CANFD1回调函数
+ */
+void CAN1_FD_Callback(Struct_CANFD_Rx_Buffer *frame)
+{
+    if(!ENABLE_CAN1_FD) return;
+}
+
+/**
+ * @brief CANFD2回调函数
+ */
+void CAN2_FD_Callback(Struct_CANFD_Rx_Buffer *frame)
+{
+    if(!ENABLE_CAN2_FD) return;
+}
+
+/**
+ * @brief CANFD3回调函数
+ */
+void CAN3_FD_Callback(Struct_CANFD_Rx_Buffer *frame)
+{
+    if(!ENABLE_CAN1_FD) return;
+}
+
+/**
  * @brief Chassis_CAN1回调函数
  *
  * @param CAN_RxMessage CAN1收到的消息
@@ -544,6 +568,11 @@ extern "C" void Task_Init()
     DWT_Init(480);
 
     /********************************** 驱动层初始化 **********************************/
+    /* CANFD回调函数注册
+    CAN_Register_FD_Callback(&hfdcan1, CAN1_FD_Callback);
+    CAN_Register_FD_Callback(&hfdcan2, CAN2_FD_Callback);
+    CAN_Register_FD_Callback(&hfdcan3, CAN3_FD_Callback);
+    */
 	#ifdef CHASSIS
 
         //集中总线can1/can2
