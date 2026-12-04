@@ -483,8 +483,8 @@ void TIM_CAN_PeriodElapsedCallback()
 //        CAN_Send_Data(&hfdcan3, 0x197, CAN3_Chassis_Tx_Data_E, 8);
 //        CAN_Send_Data(&hfdcan3, 0x198, CAN3_Chassis_Tx_Data_D, 8);
 //        CAN_Send_Data(&hfdcan3, 0x196, CAN3_Chassis_Tx_Data_F, 8);
-        //超电
-        CAN_Send_Data(&hfdcan3, 0x66, CAN_Supercap_Tx_Data, 8);
+        //超电（与底盘同在CAN1）
+        CAN_Send_Data(&hfdcan1, 0x66, CAN_Supercap_Tx_Data, 8);
         mod20 = 0;
     }
     #elif defined (GIMBAL)

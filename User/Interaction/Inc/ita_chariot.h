@@ -211,10 +211,8 @@ class Class_Chariot
 public:
     #ifdef CHASSIS
     
-        //获取yaw电机编码器值 用于底盘和云台坐标系的转换
-        //底盘随动PID环
-        Class_LK_Motor Motor_Yaw;
-        Class_PID PID_Chassis_Follow;
+        //底盘直连遥控器（无云台，不用 Motor_Yaw 做坐标旋转）
+        Class_DR16 DR16;
 
         Class_IMU Boardc_BMI;
 
@@ -249,6 +247,7 @@ public:
     
     #ifdef CHASSIS
 
+        void Control_Chassis_Test();
         void CAN_Chassis_Rx_Gimbal_Callback(uint8_t *Rx_Data);
         void CAN_Chassis_Tx_Gimbal_Callback(uint8_t *tx_data);
         void CAN_Chassis_Rx_Gimbal_Callback_1();

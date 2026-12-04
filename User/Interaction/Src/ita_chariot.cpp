@@ -47,14 +47,10 @@ void Class_Chariot::Init(float __DR16_Dead_Zone)
         Chassis.Referee = &Referee;
         Chassis.Init();
 
-        // 底盘随动PID环初始化
-        PID_Chassis_Follow.Init(-0.15f, 0.0f, -0.0008f, 0.0f, 2.5f, 5.5f);
-        //PID_Chassis_Follow.Init(0.f, 0.0f, 0.0f, 0.0f, 2.5f, 5.5f);
+        //遥控器（无云台，底盘直连）
+        DR16.Init(&huart5, &huart1);
+        DR16_Dead_Zone = __DR16_Dead_Zone;
 
-        
-		Motor_Yaw.Init(&hfdcan2, LK_Motor_ID_0x141, 200.f, 0, 33.0f, LK_Motor_Control_Method_IMU_ANGLE, LK_Motor_Control_Torque);
-        Chassis.Motor_Yaw = &Motor_Yaw;
-        
         //超电
         Chassis.Supercap.Referee = &Referee;
 
@@ -124,6 +120,59 @@ void Class_Chariot::CAN_Chassis_Tx_Gimbal_Callback_1(uint8_t *tx_data)
     Shooter_Speed = uint16_t(Referee.Get_Shoot_Speed() * 10);
     memcpy(tx_data, &Shooter_Speed, sizeof(uint16_t));
 }
+
+/**
+ * @brief 单底盘遥控器直连控制（无上下板通信时使用）
+ *        左摇杆控制平移，右摇杆X控制底盘转向，
+ *        左拨杆上=小陀螺（右拨杆下=反向小陀螺），中=手动模式，下=失能
+ */
+void Class_Chariot::Control_Chassis_Test()
+{
+    //遥控器离线时直接失能底盘（50ms在线检测为准，此处兜底）
+    if (DR16.Get_DR16_Status() == DR16_Status_DISABLE)
+    {
+        Chassis.Set_Chassis_Control_Type(Chassis_Control_Type_DISABLE);
+        return;
+    }
+
+    //遥控器摇杆值（排除死区）
+    float dr16_l_x = 0, dr16_l_y = 0, dr16_r_x = 0;
+    dr16_l_x = (Math_Abs(DR16.Get_Left_X()) > DR16_Dead_Zone) ? DR16.Get_Left_X() : 0;
+    dr16_l_y = (Math_Abs(DR16.Get_Left_Y()) > DR16_Dead_Zone) ? DR16.Get_Left_Y() : 0;
+    dr16_r_x = (Math_Abs(DR16.Get_Right_X()) > DR16_Dead_Zone) ? DR16.Get_Right_X() : 0;
+
+    //矩形到圆形映射，保证摇杆打满时各方向最大速度一致
+    //底盘解算约定x向左为正，而摇杆右拨为正，故x方向取负
+    float chassis_velocity_x = -dr16_l_x * sqrt(1.0f - dr16_l_y * dr16_l_y / 2.0f) * Chassis.Get_Velocity_X_Max();
+    float chassis_velocity_y = dr16_l_y * sqrt(1.0f - dr16_l_x * dr16_l_x / 2.0f) * Chassis.Get_Velocity_Y_Max();
+
+    //设定底盘平移目标速度
+    Chassis.Set_Target_Velocity_X(chassis_velocity_x);
+    Chassis.Set_Target_Velocity_Y(chassis_velocity_y);
+
+    //拨杆选择底盘控制模式
+    if (DR16.Get_Left_Switch() == DR16_Switch_Status_UP) //左上 小陀螺（右拨杆下=反向小陀螺）
+    {
+        if (DR16.Get_Right_Switch() == DR16_Switch_Status_DOWN)
+        {
+            Chassis.Set_Chassis_Control_Type(Chassis_Control_Type_SPIN_NePositive);
+        }
+        else
+        {
+            Chassis.Set_Chassis_Control_Type(Chassis_Control_Type_SPIN_Positive);
+        }
+    }
+    else if (DR16.Get_Left_Switch() == DR16_Switch_Status_MIDDLE) //左中 手动模式
+    {
+        Chassis.Set_Chassis_Control_Type(Chassis_Control_Type_Drive);
+        //右摇杆X控制底盘转向，符号与云台板解算链路保持一致
+        Chassis.Set_Target_Omega(-dr16_r_x * Chassis.Get_Omega_Max());
+    }
+    else if (DR16.Get_Left_Switch() == DR16_Switch_Status_DOWN) //左下 失能
+    {
+        Chassis.Set_Chassis_Control_Type(Chassis_Control_Type_DISABLE);
+    }
+}
 #endif
 
 /**
@@ -175,9 +224,9 @@ void Class_Chariot::CAN_Chassis_Rx_Gimbal_Callback(uint8_t *Rx_Data)
     }
 
     float derta_angle;
-    Chassis_Angle = Motor_Yaw.Get_Now_Radian();
-    derta_angle = (Reference_Radian - Chassis_Angle) + Offset_Angle + Feedback_Angle;
-    derta_angle = derta_angle < 0 ? (derta_angle + 2 * PI) : derta_angle;
+    // 无云台：本回调仅保留上板通信兼容，不再用 Motor_Yaw 做坐标旋转
+    Chassis_Angle = 0.0f;
+    derta_angle = 0.0f;
 
     // 云台坐标系的目标速度转为底盘坐标系的目标速度 正常情况下不会更正，只有有偏移未矫正或者小陀螺或反小陀螺会更正
     //无论云台如何动，dt7传的数据可以直接对应底盘车体运动行进，而不是完全以头为正方向
@@ -1152,94 +1201,31 @@ void Class_Chariot::TIM_Calculate_PeriodElapsedCallback()
 {
 #ifdef CHASSIS
 
-	if (Chassis.Get_Chassis_Control_Type() == Chassis_Control_Type_FLLOW)
-	{
-		// 随动环
-		Chassis_Angle = Motor_Yaw.Get_Now_Angle();
-
-        // // 将角度规范化到 [-π, π] 范围内
-        // if (Chassis_Angle > 180.0f)
-        //     Chassis_Angle = Chassis_Angle - 360.0f;
-        // else if (Chassis_Angle < -180.0f)
-        //     Chassis_Angle = Chassis_Angle + 360.0f;
-
-        // if (Reference_Angle > 180.0f)
-        //     Reference_Angle = Reference_Angle - 360.0f;
-        // else if (Reference_Angle < -180.0f)
-        //     Reference_Angle = Reference_Angle + 360.0f;
-
-        // float diff = Reference_Angle - Chassis_Angle;
-        // if(diff > 360.0f)
-        // {
-        //     Reference_Angle -= 360.0f;
-        // }
-        // else if(diff < -360.0f)
-        // {
-        //     Reference_Angle += 360.0f;
-        // }
-        
-		// PID_Chassis_Follow.Set_Target(Reference_Angle);
-		// PID_Chassis_Follow.Set_Now(Chassis_Angle);
-        // //处理优劣弧
-		// if(Reference_Angle - Chassis_Angle > 180.0f)
-		// {
-		// 	PID_Chassis_Follow.Set_Target(Reference_Angle - 360.0f);
-		// }
-		// else if(Reference_Angle - Chassis_Angle < -180.0f)
-		// {
-		// 	PID_Chassis_Follow.Set_Target(Reference_Angle + 360.0f);
-		// }
-		// else
-		// {
-					
-		// }
-        float Chassis_Radian = Motor_Yaw.Get_Now_Radian();
-        float Delta_Radian   = Reference_Radian - Chassis_Radian;
-
-        Delta_Radian = Normalize_Angle_Radian_PI_to_PI(Delta_Radian);
-
-        PID_Chassis_Follow.Set_Target((Chassis_Radian + Delta_Radian) * 57.3f);
-        PID_Chassis_Follow.Set_Now(Chassis_Radian*57.3f);
-
-		PID_Chassis_Follow.TIM_Adjust_PeriodElapsedCallback();
-		 Chassis.Set_Target_Omega(PID_Chassis_Follow.Get_Out());
-        //Chassis.Set_Target_Omega(0.0f);
-        change_time = 0;
-	}
-		
-    else if(Chassis.Get_Chassis_Control_Type() == Chassis_Control_Type_SPIN_Positive)
-	{
-		//Chassis.Set_Target_Omega(Chassis.Get_Spin_Omega());
-        //补充力控底盘
-        Chassis.Set_Target_Omega(Chassis.Get_Spin_Omega());
-	}
-    else if(Chassis.Get_Chassis_Control_Type() == Chassis_Control_Type_Drive)
+    if (Chassis.Get_Chassis_Control_Type() == Chassis_Control_Type_SPIN_Positive)
     {
-        //在遥控器控制策略中实现
-        if(change_time < 100)
+        Chassis.Set_Target_Omega(Chassis.Get_Spin_Omega());
+    }
+    else if (Chassis.Get_Chassis_Control_Type() == Chassis_Control_Type_SPIN_NePositive)
+    {
+        Chassis.Set_Target_Omega(-Chassis.Get_Spin_Omega());
+    }
+    else if (Chassis.Get_Chassis_Control_Type() == Chassis_Control_Type_Drive)
+    {
+        // 直驱模式下前100拍清零角速度，防止模式切换瞬间飞车
+        if (change_time < 100)
         {
             Chassis.Set_Target_Omega(0.0f);
             change_time++;
         }
     }
-	else
-	{
-		Chassis.Set_Target_Omega(0.0f);
-	}
-
-    // 超电控制
-    if (Sprint_Status == Sprint_Status_ENABLE)
-    {
-        Chassis.Supercap.Set_Supercap_Usage_Stratage(Supercap_Usage_Stratage_Supercap_BufferPower);
-    }
     else
     {
-        Chassis.Supercap.Set_Supercap_Usage_Stratage(Supercap_Usage_Stratage_Referee_BufferPower);
+        Chassis.Set_Target_Omega(0.0f);
+        change_time = 0;
     }
-    Chassis.Supercap.TIM_Supercap_PeriodElapsedCallback();
-	// Chassis.Set_Sprint_Status(Sprint_Status);		
-    Chassis.TIM_Calculate_PeriodElapsedCallback(Sprint_Status);//还有飞坡前馈没写
-				
+
+    Chassis.TIM_Calculate_PeriodElapsedCallback(Sprint_Status);
+
 #elif defined(GIMBAL)
     Chassis_Angle = Gimbal.Motor_Yaw.Get_Now_Angle();
     float diff = reference_angle - Chassis_Angle;
@@ -1520,16 +1506,15 @@ void Class_Chariot::TIM50ms_Alive_PeriodElapsedCallback()
     {
         steer.TIM_Alive_PeriodElapsedCallback_MA600();
     }
+    Boardc_BMI.TIM1msMod50_Alive_PeriodElapsedCallback();
     if (mod50_mod3 % 3 == 0)
     {
-        // Referee.TIM1msMod50_Alive_PeriodElapsedCallback();
         Chassis.Supercap.TIM_Alive_PeriodElapsedCallback();
-        TIM1msMod50_Gimbal_Communicate_Alive_PeriodElapsedCallback();
         mod50_mod3 = 0;
     }
     if (mod50_mod7 % 7 == 0)
     {
-        Motor_Yaw.TIM_Alive_PeriodElapsedCallback();
+        DR16.TIM1msMod50_Alive_PeriodElapsedCallback();
         mod50_mod7 = 0;
     }
     if (mod50_mod20 % 20 == 0)
@@ -1537,19 +1522,10 @@ void Class_Chariot::TIM50ms_Alive_PeriodElapsedCallback()
         Referee.TIM1msMod50_Alive_PeriodElapsedCallback();
         mod50_mod20 = 0;
     }
-    if (referee_dma_busy)
+    // DR16离线保护
+    if (DR16.Get_DR16_Status() == DR16_Status_DISABLE)
     {
-        uint32_t update_time_value = DWT_GetTimeline_ms();
-        if (update_time_value - last_update_time_value > 50000)
-        {
-            last_update_time_value = update_time_value;
-//                referee_dma_busy = 0;
-//                referee_dma_count = 0;
-        }
-    }
-    else
-    {
-        last_update_time_value = DWT_GetTimeline_ms();
+        Chassis.Set_Chassis_Control_Type(Chassis_Control_Type_DISABLE);
     }
 #elif defined(GIMBAL)
 
@@ -1586,9 +1562,11 @@ void Class_Chariot::TIM50ms_Alive_PeriodElapsedCallback()
 void Class_Chariot::TIM_Alive_Protect_PeriodElapsedCallback()
 {
 #ifdef CHASSIS
-    if (Motor_Yaw.Get_LK_Motor_Status() == LK_Motor_Status_DISABLE ||
-        Gimbal_Status == Gimbal_Status_DISABLE)
+    if (DR16.Get_DR16_Status() == DR16_Status_DISABLE)
     {
+        Chassis.Set_Target_Velocity_X(0);
+        Chassis.Set_Target_Velocity_Y(0);
+        Chassis.Set_Target_Omega(0);
         Chassis.Set_Chassis_Control_Type(Chassis_Control_Type_DISABLE);
     }
 #endif
