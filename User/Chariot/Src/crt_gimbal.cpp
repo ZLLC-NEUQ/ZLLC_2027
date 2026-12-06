@@ -607,6 +607,9 @@ void Class_Gimbal::Output()
                         /* M67绝对角方案: 上位机的yaw字段是目标的世界角(与IMU同一世界系)
                            目标相对大Yaw平台的水平角 = 视觉世界角 - 大Yaw的IMU世界角 (0=炮管正前) */
                         Target_Yaw_Angle = MiniPC_Target_Yaw - Motor_Main_Yaw.Get_Transform_Angle();
+                        //优劣弧: Rx与BMI都是±180内的角, 直接相减可能得到±358(两者分居±180两侧)
+                        //必须先归一到±180再限幅, 否则会被钳成反方向的±70, 小Yaw就会从一端甩到另一端
+                        Angle_Continuity_Process(&Target_Yaw_Angle, 0.0f);
                         Math_Constrain(&Target_Yaw_Angle, -LIMIT_YAW_ANGLE, LIMIT_YAW_ANGLE);
                     }
                     Target_Pitch_Angle = MiniPC_Target_Pitch;
