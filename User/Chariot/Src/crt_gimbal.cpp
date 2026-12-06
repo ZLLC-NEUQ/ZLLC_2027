@@ -24,6 +24,11 @@
 /* Function prototypes -------------------------------------------------------*/
 #define LOCK_Omega 0.0f
 
+//折叠限速(不做目标斜坡): 离折叠位远时加大MIT阻尼kd限制下落速度, 靠近目标时切回小阻尼避免静止齿颤
+#define FOLD_KD_FAR 1.f
+#define FOLD_KD_NEAR 0.0f
+#define FOLD_KD_SWITCH_ANGLE 0.12f   //rad, 距目标小于该值视为到位
+
 void Class_DM_Motor_J4310::Init(FDCAN_HandleTypeDef *hcan, Enum_DM_Motor_ID __CAN_ID,
                                 Enum_DM_Motor_Control_Method __Control_Method,
                                 int32_t __Position_Offset, float __Omega_Max, float __Torque_Max)
@@ -337,11 +342,6 @@ void Class_Gimbal::Output()
     static uint8_t main_yaw_aligned = 0;
     static uint8_t fold_step = 0;
 
-    if (Gimbal_Control_Type != Gimbal_Control_Type_MINIPC)
-    {
-        Vision_Yaw_Aligned = 0;         // 退出自瞄后清除, 下次进入重新对齐
-    }
-
     // unfold_pending 是 Class_Gimbal 的成员变量, 由 ita_chariot 在 Fold_Cmd==0 退出 FOLD 时置 1
 
     if (Gimbal_Control_Type == Gimbal_Control_Type_DISABLE)
@@ -411,6 +411,7 @@ void Class_Gimbal::Output()
             Motor_Roll.Set_DM_Motor_Control_Method(DM_Motor_Control_Method_MIT_POSITION);
             Motor_Roll.Set_Target_Angle(ROLL_VERTICAL);
             Motor_Roll.Set_Target_Omega(LOCK_Omega);
+            Motor_Roll.Set_MIT_K_D(FOLD_KD_NEAR);   //非折叠时恢复小阻尼
 
             Motor_Yaw.Set_Transform_Target_Vel(0.0f);
             Motor_Yaw.Set_Transform_Target_Acc(0.0f);
@@ -482,11 +483,19 @@ void Class_Gimbal::Output()
                 //大Yaw沿用Control_Gimbal里摇杆累加的目标, 只做连续性处理
                 Angle_Continuity_Process(&Target_Main_Yaw_Angle, Boardc_BMI.Get_Angle_Yaw());
                 Motor_Main_Yaw.Set_Target_Angle(Target_Main_Yaw_Angle);
-                //MIT位置环直接跟随目标角, 一步跳到折叠位会瞬间甩过去; 用斜坡慢慢挪
-                //dt=1ms, 0.001 rad/ms ≈ 1 rad/s(约57°/s), 想更慢就调小这个值
-                Motor_Roll.Slew_To_Target_Angle(Target_Roll_Angle, 0.005f);
-                Motor_Pitch.Set_Target_Angle(5.50486765f);
+                //MIT位置环直接跟随目标角; 不用目标斜坡(斜坡状态会被其它分支改写导致中途跳变),
+                //改用阻尼限速: 离目标远时kd大, 由MIT阻尼项把折叠速度压下来; 到位附近kd切小
+                Motor_Roll.Set_Target_Angle(Target_Roll_Angle);
                 Motor_Roll.Set_Target_Omega(0.0f);
+                if (fabs(Target_Roll_Angle - Motor_Roll.Get_Now_Angle()) > FOLD_KD_SWITCH_ANGLE)
+                {
+                    Motor_Roll.Set_MIT_K_D(FOLD_KD_FAR);
+                }
+                else
+                {
+                    Motor_Roll.Set_MIT_K_D(FOLD_KD_NEAR);
+                }
+                Motor_Pitch.Set_Target_Angle(5.50486765f);
             }
         }
         else if ((Get_Gimbal_Control_Type() == Gimbal_Control_Type_MINIPC) && (MiniPC->Get_MiniPC_Status() != MiniPC_Status_DISABLE))
@@ -591,20 +600,14 @@ void Class_Gimbal::Output()
                 {
                     if(MiniPC->Get_Camera_Id() == 1 || MiniPC->Get_Camera_Id() == 2)
                     {
-                        Target_Yaw_Angle = 0.0f;
+                        Target_Yaw_Angle = 0.0f;    //侧后相机: 小Yaw回正前方
                     }
                     else
                     {
-                    if (Vision_Yaw_Aligned == 0)
-                    {
-                        /* 切换瞬间对齐: 以当前炮管实际指向为基准, 使自瞄接管时目标角等于当前角, 不跳变
-                           前提: 切入自瞄(或目标首次出现)时炮管已大致指向目标;
-                           若先开自瞄再出目标, 退出自瞄重新进入一次即可重新对齐 */
-                        Vision_Yaw_Align_Offset = MiniPC_Target_Yaw - Motor_Main_Yaw.Get_Transform_Angle()
-                                                  - (Motor_Yaw.Get_Zero_Offset_Angle() - YAW_MOUNT_OFFSET);
-                        Vision_Yaw_Aligned = 1;
-                    }
-                    Target_Yaw_Angle = MiniPC_Target_Yaw - Motor_Main_Yaw.Get_Transform_Angle() - Vision_Yaw_Align_Offset;
+                        /* M67绝对角方案: 上位机的yaw字段是目标的世界角(与IMU同一世界系)
+                           目标相对大Yaw平台的水平角 = 视觉世界角 - 大Yaw的IMU世界角 (0=炮管正前) */
+                        Target_Yaw_Angle = MiniPC_Target_Yaw - Motor_Main_Yaw.Get_Transform_Angle();
+                        Math_Constrain(&Target_Yaw_Angle, -LIMIT_YAW_ANGLE, LIMIT_YAW_ANGLE);
                     }
                     Target_Pitch_Angle = MiniPC_Target_Pitch;
                     
@@ -612,13 +615,17 @@ void Class_Gimbal::Output()
                     pre_pitch_angle = Target_Pitch_Angle;
                 }
 
-                // 怕超出限位到死区
+                // 限幅: 0=炮管正前方, ±LIMIT_YAW_ANGLE
                 Math_Constrain(&Target_Yaw_Angle, -LIMIT_YAW_ANGLE, LIMIT_YAW_ANGLE);
                 Math_Constrain(&Target_Pitch_Angle, Min_Pitch_Angle, Max_Pitch_Angle);
 
-                Angle_Continuity_Process(&Target_Yaw_Angle, Motor_Yaw.Get_Zero_Offset_Angle());
+                //先把平台角换算到与反馈同一坐标系(编码器系), 再做连续性处理, 才会走最近的一侧
+                float Target_Yaw_Encoder = Target_Yaw_Angle ;
+                Angle_Continuity_Process(&Target_Yaw_Encoder, Motor_Yaw.Get_Zero_Offset_Angle());
 
-                Motor_Yaw.Set_Target_Angle(Target_Yaw_Angle + YAW_MOUNT_OFFSET);
+                //Motor_Yaw.Set_Target_Angle(Target_Yaw_Angle + YAW_MOUNT_OFFSET);
+                //Motor_Yaw.Set_Target_Angle(Target_Yaw_Angle);
+                Motor_Yaw.Set_Target_Angle(Target_Yaw_Encoder);
                 Motor_Pitch.Set_Target_Angle(Target_Pitch_Angle);
 
                 Motor_Yaw.Set_Transform_Target_Vel(MiniPC->Get_yaw_vel() / 57.3f);
@@ -679,7 +686,7 @@ void Class_Gimbal::Output()
                 Motor_Pitch.Set_Transform_Target_Vel(0.0f);
                 Motor_Pitch.Set_Transform_Target_Acc(0.0f);
 
-                pre_yaw_angle = Motor_Yaw.Get_Zero_Offset_Angle();
+                pre_yaw_angle = Motor_Yaw.Get_Zero_Offset_Angle() - YAW_MOUNT_OFFSET;   //统一存"0=炮管正前"坐标系
                 pre_pitch_angle = Motor_Pitch.Get_Transform_Angle();
             }
         }
@@ -780,7 +787,7 @@ void Class_Gimbal::TIM_Calculate_PeriodElapsedCallback()
 
     //调试观测: 分别记录两种Pitch角度来源
     Debug_Pitch_Encoder_Angle = (Motor_Pitch.Get_Now_Angle() - 5.37f) * 57.2958f;
-    Debug_Pitch_External_IMU_Angle = -External_IMU.Get_Angle_Pitch();
+    Debug_Pitch_External_IMU_Angle = -External_IMU.Get_Angle_Pitch() + PITCH_IMU_OFFSET;
     //角速度统一换成°/s, 方便和外置IMU陀螺同轴对比
     Debug_Pitch_Encoder_Omega = Motor_Pitch.Get_Now_Omega() * 57.2958f;
     Debug_External_IMU_Gyro_Pitch = External_IMU.Get_Gyro_Pitch() * 57.2958f;
@@ -804,7 +811,9 @@ void Class_Gimbal::TIM_Calculate_PeriodElapsedCallback()
     {
     //速度反馈用电机自带速度的低通结果, 避开外置IMU串口延迟
     Motor_Pitch.Set_Transform_Omega(Pitch_Omega_LPF);
-    Motor_Pitch.Set_Transform_Angle((Motor_Pitch.Get_Now_Angle() - 5.37f) * 57.2958f);
+    // Motor_Pitch.Set_Transform_Angle((Motor_Pitch.Get_Now_Angle() - 5.37f) * 57.2958f);
+    //Pitch反馈改用外置IMU的重力绝对俯仰(度)
+    Motor_Pitch.Set_Transform_Angle(-External_IMU.Get_Angle_Pitch() + PITCH_IMU_OFFSET);
     }
     
 

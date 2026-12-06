@@ -360,7 +360,9 @@ void Class_Chariot::MiniPC_Data_Updata()
     //注意，因为上电时刻的小头imu不一定是与大yaw正对的，会影响到自瞄，这样执行角度的时候直接减去大Yaw的IMU就可以了
     MiniPC.Set_Gimbal_Now_Yaw_Angle(Gimbal.Boardc_BMI.Get_Angle_Yaw() + Gimbal.Motor_Yaw.Get_Zero_Offset_Angle());
     MiniPC.Set_Gimbal_Now_Roll_Angle(Gimbal.External_IMU.Get_Angle_Roll());
-    MiniPC.Set_Gimbal_Now_Pitch_Angle(-Gimbal.External_IMU.Get_Angle_Pitch());
+    // 外置IMU的pitch零点与电控内部使用的编码器角零点不一致, 会让自瞄pitch比手瞄固定偏一个常数
+    MiniPC.Set_Gimbal_Now_Pitch_Angle(-Gimbal.External_IMU.Get_Angle_Pitch() + PITCH_IMU_OFFSET);
+    //MiniPC.Set_Gimbal_Now_Pitch_Angle(Gimbal.Motor_Pitch.Get_Transform_Angle());   // Pitch反馈已换成外置IMU(-IMU_pitch+PITCH_IMU_OFFSET), 此处自动跟随同一基准
     MiniPC.Set_Gimbal_Now_Relative_Angle(Gimbal.Motor_Main_Yaw.Get_Now_Angle() - Reference_Angle_Chariot * 57.3f);
     MiniPC.Set_Gimbal_Now_Main_Yaw_Angle(Gimbal.Boardc_BMI.Get_Angle_Yaw());
 }

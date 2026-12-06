@@ -109,8 +109,9 @@ float yaw_offset = 0.0025;
 EKF_ITCM_CODE void IMU_QuaternionEKF_Update(float gx, float gy, float gz, float ax, float ay, float az, float dt, QEKF_INS_t *QEKF_INS)
 {
     // 0.5(Ohm-Ohm^bias)*deltaT,用于更新工作点处的状态转移F矩阵
-    static float halfgxdt, halfgydt, halfgzdt;
-    static float accelInvNorm;
+    // 中间量必须用自动变量: 两个EKF实例运行在不同优先级的任务里, static会被互相覆盖
+    float halfgxdt, halfgydt, halfgzdt;
+    float accelInvNorm;
     if (!QEKF_INS->Initialized)
     {
         IMU_QuaternionEKF_Init(10, 0.001, 1000000 * 10, 0.9996 * 0 + 1, 0 , 0 , QEKF_INS);
@@ -241,8 +242,8 @@ EKF_ITCM_CODE void IMU_QuaternionEKF_Update(float gx, float gy, float gz, float 
  */
 EKF_ITCM_CODE void IMU_QuaternionEKF_F_Linearization_P_Fading(KalmanFilter_t *kf, void* Para1)
 {
-    static float q0, q1, q2, q3;
-    static float qInvNorm;
+    float q0, q1, q2, q3;
+    float qInvNorm;
 
     QEKF_INS_t *QEKF_INS = (QEKF_INS_t*)Para1;
 
@@ -300,7 +301,7 @@ EKF_ITCM_CODE void IMU_QuaternionEKF_F_Linearization_P_Fading(KalmanFilter_t *kf
  */
 EKF_ITCM_CODE void IMU_QuaternionEKF_SetH(KalmanFilter_t *kf, void* Para1)
 {
-    static float doubleq0, doubleq1, doubleq2, doubleq3;
+    float doubleq0, doubleq1, doubleq2, doubleq3;
 
     QEKF_INS_t *QEKF_INS = (QEKF_INS_t*)Para1;
 
@@ -343,7 +344,7 @@ EKF_ITCM_CODE void IMU_QuaternionEKF_SetH(KalmanFilter_t *kf, void* Para1)
  */
 EKF_ITCM_CODE void IMU_QuaternionEKF_xhatUpdate(KalmanFilter_t *kf, void* Para1)
 {
-    static float q0, q1, q2, q3;
+    float q0, q1, q2, q3;
 
     QEKF_INS_t *QEKF_INS = (QEKF_INS_t*)Para1;
 
