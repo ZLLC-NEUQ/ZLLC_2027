@@ -5,3 +5,6 @@
 
 # enable onboard OSD chip
 # atxxxx start -s
+
+# Start the companion AK link on UART1.
+uart_ak start

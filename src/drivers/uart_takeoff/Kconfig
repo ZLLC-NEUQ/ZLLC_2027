@@ -1,0 +1,5 @@
+menuconfig DRIVERS_UART_TAKEOFF
+    bool "uart_takeoff"
+    default n
+    ---help---
+        Receive a custom UART takeoff command.

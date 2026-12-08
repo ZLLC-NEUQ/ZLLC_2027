@@ -1,0 +1,6 @@
+menuconfig DRIVERS_UART_AK
+	bool "uart_ak"
+	depends on PLATFORM_NUTTX && BOARD_SERIAL_TEL1 != ""
+	default n
+	---help---
+		Send AK IMU frames and decode companion velocity frames on TELEM1.

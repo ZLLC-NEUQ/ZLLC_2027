@@ -67,6 +67,18 @@ add_subdirectory(px4_work_queue)
 add_subdirectory(work_queue)
 
 if("${PX4_PLATFORM}" MATCHES "nuttx")
+	set(vscode_compile_commands "\"${PX4_BINARY_DIR}/compile_commands.json\"")
+
+	# Keep firmware sources configured when the same board's bootloader is built.
+	if("${PX4_BOARD_LABEL}" MATCHES "bootloader")
+		get_filename_component(build_root "${PX4_BINARY_DIR}" DIRECTORY)
+		set(firmware_compile_commands "${build_root}/${PX4_BOARD}_default/compile_commands.json")
+
+		if(EXISTS "${firmware_compile_commands}")
+			set(vscode_compile_commands "\"${firmware_compile_commands}\",\n                ${vscode_compile_commands}")
+		endif()
+	endif()
+
 	configure_file(${CMAKE_CURRENT_SOURCE_DIR}/c_cpp_properties.json.nuttx.in ${PX4_SOURCE_DIR}/.vscode/c_cpp_properties.json @ONLY)
 else()
 	configure_file(${CMAKE_CURRENT_SOURCE_DIR}/c_cpp_properties.json.in ${PX4_SOURCE_DIR}/.vscode/c_cpp_properties.json @ONLY)

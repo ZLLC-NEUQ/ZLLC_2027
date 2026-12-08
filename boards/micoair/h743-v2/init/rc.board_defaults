@@ -12,6 +12,10 @@ param set-default SYS_HAS_MAG 1
 param set-default PWM_MAIN_TIM0 -4
 param set-default RC_INPUT_PROTO -1
 
+# Reserve UART1 (TELEM1) for AK and UART2 (GPS2) for uart_takeoff.
+set PRT_TEL1_ 1
+set PRT_GPS2_ 1
+param set-default MAV_0_CONFIG 0
 param set-default MAV_2_CONFIG 104
 param set-default SER_TEL4_BAUD 115200
 
@@ -21,7 +25,7 @@ param set-default MC_ROLLRATE_K 0.35
 param set-default MC_YAWRATE_K 1.2
 param set-default MC_YAWRATE_MAX 360
 param set-default MAV_TYPE 2
-param set-default MSP_OSD_CONFIG 202
+param set-default MSP_OSD_CONFIG 0
 param set-default CA_AIRFRAME 0
 param set-default CA_ROTOR_COUNT 4
 param set-default CBRK_SUPPLY_CHK 894281

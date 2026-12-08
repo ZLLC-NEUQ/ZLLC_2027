@@ -236,6 +236,8 @@ set(msg_files
 	UavcanParameterValue.msg
 	UlogStream.msg
 	UlogStreamAck.msg
+	UartAltitudeRequest.msg
+	UartAltitudeStatus.msg
 	VehicleAcceleration.msg
 	VehicleAirData.msg
 	VehicleConstraints.msg

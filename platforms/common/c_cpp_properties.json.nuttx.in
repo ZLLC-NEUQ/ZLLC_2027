@@ -10,8 +10,10 @@
             ],
             "defines": [],
             "macFrameworkPath": [],
-            "configurationProvider": "ms-vscode.cmake-tools",
-            "cppStandard": "c++14",
+            "compileCommands": [
+                @vscode_compile_commands@
+            ],
+            "cppStandard": "c++@CMAKE_CXX_STANDARD@",
             "cStandard": "c11",
             "dotConfig": "@PX4_BINARY_DIR@/NuttX/nuttx/.config",
             "forcedInclude": [
