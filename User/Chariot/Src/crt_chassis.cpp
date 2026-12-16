@@ -80,8 +80,12 @@ static float vofa_t = 0.0f;
  *       [18]前舵DM编码器原始角度(本体方向,rad,16位) [19]前舵DM裸测速(α方向,rad/s)
  *       [20]前舵MA600磁编测速(α方向,rad/s)
  *       [21]Y速度环z1观测速度(m/s) [22]Y速度环z2总扰动(m/s^2) (仅CHASSIS_LOOP_LADRC)
- *       （[18]~[20]用于对比磁编角度/DM编码器角度、定位抖动来源；[21][22]用于Y环LADRC观测，均不参与控制） */
-#define DBG_EXT_NUM 23
+ *       [23..25]IMU陀螺原始X/Y/Z轴(rad/s) [26..28]IMU加速度原始X/Y/Z轴(m/s^2,含重力)
+ *       [29][30]IMU解算Roll/Pitch(度)
+ *       [31]里程计正解算的偏航角速度(rad/s，与vofa_ch[6]的陀螺反馈对比用)
+ *       （[18]~[20]用于对比磁编角度/DM编码器角度、定位抖动来源；[21][22]用于Y环LADRC观测；
+ *         [23]~[30]用于IMU轴向标定与杠杆臂标定；[31]用于偏航反馈源对比，均不参与控制） */
+#define DBG_EXT_NUM 32
 float dbg_ext[DBG_EXT_NUM];
 #endif
 
@@ -428,11 +432,15 @@ void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity
     // 偏航环：输出扭矩；Kp=30，限幅49N·m取纯转向起步克服静摩擦所需上限
     PID_Omega.Init(30.0f, 0.0f, 0.0f, 0.0f, 10.0f, 49.0f, 0.0f, 0.0f, 0.00f, 0.002f);
 
-    // 偏航环一阶LADRC: b0=1/J, J理论估计约2kg*m^2 => b0=0.5; 限幅49N*m与PID一致
+    // 偏航环一阶LADRC: b0=1/J, 取理论 J≈2kg·m² => b0=0.5
+    // 注意: 曾按"扭矩-角加速度"回归试过 b0=0.28, 实测同转速下扭矩纹波 2.1→8.3N·m(放大4倍)。
+    // 原因是 u≈(wc/b0)·e, b0 与 wc 同处一个环路增益里: 14/0.5=28 是实测甜点, 14/0.28=50 噪声放大过度。
+    // 该回归 R² 仅0.337, 不足以定 b0, 不要再用它当依据。
     // 实测调参(2026-12-16, 原地旋转)：wo15/wc5 滞后355ms/误差RMS0.652 → wo30/wc10 滞后130ms/0.631
     // (PID基线 滞后180ms/1.128)。提带宽换来滞后下降，代价是扭矩std 29.6→34.5N·m(反馈wz为轮速里程计，噪声被放大)
-    // z2限幅20rad/s^2(约40N*m, 低于49限幅)；wo*T=0.06<<0.3，离散稳定
-    LADRC_Omega.Init(LADRC_Order_1, 0.5f, 30.0f, 10.0f, 49.0f, 0.002f);
+    // 2026-12-16 第二次: 反馈源改为陀螺(CHASSIS_WZ_GYRO)后噪声降2~3倍, 再提一档到 wo42/wc14
+    // z2限幅20rad/s^2(约40N*m, 低于49限幅)；wo*T=0.084<<0.3，离散稳定
+    LADRC_Omega.Init(LADRC_Order_1, 0.5f, 42.0f, 14.0f, 49.0f, 0.002f);
     LADRC_Omega.Set_Z2_Max(20.0f);
 
     Kalman_Filter_Init(&Chassis_Speed_Kalman, 6, 0, 6);
@@ -774,7 +782,26 @@ void Class_Steering_Wheel_Chassis::Chassis_Speed_Estimate()
     // 绕过卡尔曼：直接使用轮式里程计（Vx/Vy/Wz 全部来自三轮轮速逆解算，不依赖IMU）
     Now_Velocity_X = tmp_Velocity_Vx;
     Now_Velocity_Y = tmp_Velocity_Vy;
-    Now_Omega      = tmp_Omega;
+    Now_Omega_Odometry = tmp_Omega;     // 保留里程计结果供诊断/掉线回退
+#if CHASSIS_WZ_GYRO
+    // 偏航反馈改用IMU陀螺：里程计在三轮原地搓地时因轮胎滑移低估约20%，且其29Hz噪声
+    // 会被偏航环wc放大成扭矩抖动。刻度系数见 CHASSIS_GYRO_YAW_SCALE，零偏静止在线估计。
+    if (IMU->Get_IMU_Status() != IMU_Status_DISABLE)
+    {
+        // 静止判据用里程计wz：车不转时陀螺读数即零偏，缓慢跟随以抵消温漂(τ≈2s)
+        if (fabsf(tmp_Omega) < 0.05f)
+        {
+            Gyro_Yaw_Bias += 0.001f * (IMU->Get_Gyro_Yaw() - Gyro_Yaw_Bias);
+        }
+        Now_Omega = (IMU->Get_Gyro_Yaw() - Gyro_Yaw_Bias) * CHASSIS_GYRO_YAW_SCALE;
+    }
+    else
+    {
+        Now_Omega = tmp_Omega;          // IMU掉线回退里程计，避免偏航环失去反馈
+    }
+#else
+    Now_Omega = tmp_Omega;
+#endif
 #else
     // 无云台，IMU量测即车体系，无需坐标旋转
     Set_Chassis_Kalman_Measure(tmp_Velocity_Vx, tmp_Velocity_Vy, Ins_Accel_X_b, Ins_Accel_Y_b, tmp_Omega, IMU->Get_Gyro_Yaw());
@@ -2055,6 +2082,18 @@ void Class_Steering_Wheel_Chassis::TIM_Calculate_PeriodElapsedCallback(Enum_Spri
     dbg_ext[21] = LADRC_Velocity_Y.Get_Z1();                //Y速度环z1观测速度m/s
     dbg_ext[22] = LADRC_Velocity_Y.Get_Z2();                //Y速度环z2总扰动m/s^2
 #endif
+    // IMU轴向标定：陀螺/加速度均取BMI088原始轴(加速度含重力、未做离心补偿)。
+    // 编码器定标用：静止水平时竖直轴≈±9.8即可判Z极性；手转车体看Gyro_Z符号定正方向；
+    // 原地多档匀速自转时对横向加速度做ω²回归即得质心相对IMU的位移r
+    dbg_ext[23] = IMU->Get_Gyro_Pitch();                    //陀螺原始X轴rad/s
+    dbg_ext[24] = IMU->Get_Gyro_Roll();                     //陀螺原始Y轴rad/s
+    dbg_ext[25] = IMU->Get_Gyro_Yaw();                      //陀螺原始Z轴rad/s(车体竖轴)
+    dbg_ext[26] = IMU->Get_Accel_X();                       //加速度原始X轴m/s^2(含重力)
+    dbg_ext[27] = IMU->Get_Accel_Y();                       //加速度原始Y轴m/s^2(含重力)
+    dbg_ext[28] = IMU->Get_Accel_Z();                       //加速度原始Z轴m/s^2(含重力)
+    dbg_ext[29] = IMU->Get_Angle_Roll();                    //解算Roll 度
+    dbg_ext[30] = IMU->Get_Angle_Pitch();                   //解算Pitch 度
+    dbg_ext[31] = Now_Omega_Odometry;                       //里程计偏航角速度rad/s(对比陀螺反馈)
     #endif
 
     Supercap.Set_Supercap_Control_Status(Supercap_Control_Status_ENABLE);

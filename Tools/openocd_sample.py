@@ -66,6 +66,10 @@ DBG_EXT_NAMES = [
     "steer_out_1", "steer_out_2",
     "dm_angle_raw_0", "dm_omega_raw_0", "ma600_omega_0",
     "y_z1", "y_z2",
+    "imu_gyro_x", "imu_gyro_y", "imu_gyro_z",
+    "imu_accel_x", "imu_accel_y", "imu_accel_z",
+    "imu_roll_deg", "imu_pitch_deg",
+    "omega_odom",
 ]
 
 # 每个预置 = 若干 (符号名, 通道名列表) 块

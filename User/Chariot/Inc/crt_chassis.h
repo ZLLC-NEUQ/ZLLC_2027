@@ -66,6 +66,13 @@
 // 三环参数集中在 Class_Steering_Wheel_Chassis::Init()，b0 分别取 1/m、1/m、1/J
 // 验证期开启时 VOFA 同步追加 [33]输出力 [34]z1观测速度 [35]z2总扰动 三通道
 #define CHASSIS_LOOP_LADRC 1
+// 偏航(wz)反馈源：1=IMU陀螺yaw，0=三轮里程计正解算
+// 里程计在三轮原地搓地时因轮胎滑移低估约20%(实测指令3.0时陀螺3.6/里程计3.0~3.3)，
+// 且29Hz噪声会被偏航环wc放大成扭矩抖动；陀螺刻度已用"手转一整圈"标定(积分368.2°/360°)
+// IMU掉线时自动回退里程计，不受该开关影响
+#define CHASSIS_WZ_GYRO 1
+// 陀螺yaw刻度系数：实测积分368.2°对应真实360° → 360/368.2=0.9778
+#define CHASSIS_GYRO_YAW_SCALE 0.9778f
 // b0标定模式：开环恒定力注入，OZONE触发
 // 走B路线(不标定)：b0 直接取 1/m，靠地面匀速 ch[33]稳态≈11N / z2≈-0.3 反验传动增益k，
 // 该路径自带约37%滚阻偏差，收益不抵操作成本，故关闭；需要时改回1即可
@@ -775,6 +782,10 @@ protected:
     float Now_Velocity_Y = 0.0f;
     // 当前角速度
     float Now_Omega = 0.0f;
+    // 里程计正解算的角速度(诊断与IMU掉线回退用)
+    float Now_Omega_Odometry = 0.0f;
+    // 陀螺yaw零偏在线估计：静止(里程计wz≈0)时缓慢跟随，抵消温漂
+    float Gyro_Yaw_Bias = 0.0f;
     // 直驱下的目标角速度
     float Target_Drive_Omega = 0.0f;
 
