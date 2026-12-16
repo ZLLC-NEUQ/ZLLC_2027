@@ -62,10 +62,10 @@
 // 运动中转位摩擦圆侧向预算：切向额度=μN·sqrt(1-(δ/δ_sat)²)，仅轮速>0.2m/s启用；
 // δ_sat待90°转弯测试标定
 #define CHASSIS_FRICTION_CIRCLE_LAT 0
-// X轴速度环控制器：1=一阶LADRC，0=原PID
-// 验证期开启：VOFA同步追加[33]输出力[34]z1观测速度[35]z2总扰动三通道，
-// 判据见本文件 CHASSIS_VX_LOOP_LADRC 相关参数与Docs说明
-#define CHASSIS_VX_LOOP_LADRC 1
+// 三环(X/Y/WZ)控制器统一开关：1=全部一阶LADRC，0=全部回退原PID
+// 三环参数集中在 Class_Steering_Wheel_Chassis::Init()，b0 分别取 1/m、1/m、1/J
+// 验证期开启时 VOFA 同步追加 [33]输出力 [34]z1观测速度 [35]z2总扰动 三通道
+#define CHASSIS_LOOP_LADRC 1
 // b0标定模式：开环恒定力注入，OZONE触发
 // 走B路线(不标定)：b0 直接取 1/m，靠地面匀速 ch[33]稳态≈11N / z2≈-0.3 反验传动增益k，
 // 该路径自带约37%滚阻偏差，收益不抵操作成本，故关闭；需要时改回1即可
@@ -792,11 +792,14 @@ protected:
 #endif
 
     Class_PID PID_Omega;
+    Class_LADRC LADRC_Omega;
     Class_PID PID_Velocity_X;
 
-    // 底盘速度x LADRC, 一阶对象, 输出摩擦力（与PID_Velocity_X并列, 由CHASSIS_VX_LOOP_LADRC二选一）
+    // 底盘速度x LADRC, 一阶对象, 输出摩擦力（与PID_Velocity_X并列, 由CHASSIS_LOOP_LADRC二选一）
     Class_LADRC LADRC_Velocity_X;
     Class_PID PID_Velocity_Y;
+    // 底盘速度y LADRC, 一阶对象, 输出摩擦力（与PID_Velocity_Y并列, 由CHASSIS_LOOP_LADRC二选一）
+    Class_LADRC LADRC_Velocity_Y;
 
     // 轮向滚阻前馈(轮端N·m)：滚阻系数约0.031，按三秤静载分摊到三轮，
     // 用于抵消纯P速度环的稳态下垂

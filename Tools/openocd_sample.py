@@ -39,7 +39,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_AXF = os.path.join(REPO_ROOT, "MDK-ARM", "output", "ZLLC_2027.axf")
 DEFAULT_OUT_DIR = os.path.join(REPO_ROOT, "build", "openocd_csv")
 
-# crt_chassis.cpp 中 vofa_ch 的通道定义（CHASSIS_VX_LOOP_LADRC=1 时为 36 通道）
+# crt_chassis.cpp 中 vofa_ch 的通道定义（CHASSIS_LOOP_LADRC=1 时为 36 通道）
 CHASSIS_VOFA_NAMES = [
     "t_s", "target_vx", "now_vx", "target_vy", "now_vy", "target_omega", "now_omega",
     "steer_angle_0", "steer_angle_1", "steer_angle_2",
@@ -65,6 +65,7 @@ DBG_EXT_NAMES = [
     "steer_tq_cmd_0", "steer_tq_now_0", "steer_mos_temp_0", "steer_rotor_temp_0",
     "steer_out_1", "steer_out_2",
     "dm_angle_raw_0", "dm_omega_raw_0", "ma600_omega_0",
+    "y_z1", "y_z2",
 ]
 
 # 每个预置 = 若干 (符号名, 通道名列表) 块

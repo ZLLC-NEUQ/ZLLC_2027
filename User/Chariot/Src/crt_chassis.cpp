@@ -52,11 +52,11 @@ uint8_t jt_pow_full = 0;
  *       [16]行进轮理论功率和W [17]功率收缩系数 [18..20]限制后轮端力N(车体系，正=沿舵向推车)
  *       [21]超电实测功率W [22..24]转子扭矩反馈N·m [25]摆振状态 [26]摆振注入量m/s
  *       [27]守卫状态 [28]守卫前向速度估计 [29]侧向速度估计 [30..32]逐轮守卫收缩因子
- *       LADRC验证期(CHASSIS_VX_LOOP_LADRC=1)追加:
+ *       LADRC验证期(CHASSIS_LOOP_LADRC=1)追加:
  *       [33]LADRC输出力N [34]z1观测速度m/s [35]z2总扰动m/s^2 */
 
 // LADRC验证期多3通道: 帧长136B→148B, 921600baud下1.61ms/帧 < 2ms周期, 仍可满速发送
-#if CHASSIS_VX_LOOP_LADRC
+#if CHASSIS_LOOP_LADRC
 #define VOFA_CH_NUM 36
 #else
 #define VOFA_CH_NUM 33
@@ -79,8 +79,9 @@ static float vofa_t = 0.0f;
  *       [16..17]左后/右后舵向C620输出(电流指令)
  *       [18]前舵DM编码器原始角度(本体方向,rad,16位) [19]前舵DM裸测速(α方向,rad/s)
  *       [20]前舵MA600磁编测速(α方向,rad/s)
- *       （[18]~[20]用于对比磁编角度/DM编码器角度、定位抖动来源，不参与控制） */
-#define DBG_EXT_NUM 21
+ *       [21]Y速度环z1观测速度(m/s) [22]Y速度环z2总扰动(m/s^2) (仅CHASSIS_LOOP_LADRC)
+ *       （[18]~[20]用于对比磁编角度/DM编码器角度、定位抖动来源；[21][22]用于Y环LADRC观测，均不参与控制） */
+#define DBG_EXT_NUM 23
 float dbg_ext[DBG_EXT_NUM];
 #endif
 
@@ -419,8 +420,20 @@ void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity
     // Kp=75/限幅170N与X环一致
     PID_Velocity_Y.Init(75.0f, 60.0f, 0.0f, 0.0f, 30.0f, 170.0f, 0.0f, 0.0f, 0.15f, 0.002f);
 
+    // Y速度环一阶LADRC：x环同参起步(wo=25/wc=8)实测跟随0.72→0.98但力纹波std36→113、频繁贴150N限幅，
+    // 故降带宽 wo=25→15(ESO别追那么紧)、wc=8→5(降增益减力纹波), z2限幅维持4
+    LADRC_Velocity_Y.Init(LADRC_Order_1, 0.02773f, 15.0f, 5.0f, 150.0f, 0.002f);
+    LADRC_Velocity_Y.Set_Z2_Max(4.0f);
+
     // 偏航环：输出扭矩；Kp=30，限幅49N·m取纯转向起步克服静摩擦所需上限
     PID_Omega.Init(30.0f, 0.0f, 0.0f, 0.0f, 10.0f, 49.0f, 0.0f, 0.0f, 0.00f, 0.002f);
+
+    // 偏航环一阶LADRC: b0=1/J, J理论估计约2kg*m^2 => b0=0.5; 限幅49N*m与PID一致
+    // 实测调参(2026-12-16, 原地旋转)：wo15/wc5 滞后355ms/误差RMS0.652 → wo30/wc10 滞后130ms/0.631
+    // (PID基线 滞后180ms/1.128)。提带宽换来滞后下降，代价是扭矩std 29.6→34.5N·m(反馈wz为轮速里程计，噪声被放大)
+    // z2限幅20rad/s^2(约40N*m, 低于49限幅)；wo*T=0.06<<0.3，离散稳定
+    LADRC_Omega.Init(LADRC_Order_1, 0.5f, 30.0f, 10.0f, 49.0f, 0.002f);
+    LADRC_Omega.Set_Z2_Max(20.0f);
 
     Kalman_Filter_Init(&Chassis_Speed_Kalman, 6, 0, 6);
 
@@ -1407,18 +1420,21 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
         // 底盘失能
         for (int i = 0; i < STEERING_WHEEL_NUM; i++)
         {
-#if CHASSIS_VX_LOOP_LADRC
-            LADRC_Velocity_X.Reset();   // 清TD/观测器历史, 防止再使能瞬间输出跳变
+#if CHASSIS_LOOP_LADRC
+            // 清TD/观测器历史, 防止再使能瞬间输出跳变
+            LADRC_Velocity_X.Reset();
+            LADRC_Velocity_Y.Reset();
+            LADRC_Omega.Reset();
 #else
             PID_Velocity_X.Set_Integral_Error(0.0f);
+            PID_Velocity_Y.Set_Integral_Error(0.0f);
+            PID_Omega.Set_Integral_Error(0.0f);
 #endif
 #if CHASSIS_B0_CALIB
             // 失能时复位标定状态机, 防止再使能时继续施力(与速度环用PID还是LADRC无关)
             B0_Calib_State = 0.0f;
             B0_Calib_Trigger = 0.0f;
 #endif
-            PID_Velocity_Y.Set_Integral_Error(0.0f);
-            PID_Omega.Set_Integral_Error(0.0f);
         }
 
         for (int i = 0; i < STEERING_WHEEL_NUM; i++)
@@ -1481,46 +1497,76 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
             PID_Velocity_Y.Set_Integral_Error(0.0f);
         }
 #endif
-#if CHASSIS_VX_LOOP_LADRC
-        // 静止冻结：Vx指令与实测都接近0时复位LADRC（清z1/z2并输出0）。
+#if CHASSIS_LOOP_LADRC
+        // X/Y/WZ 三环一阶LADRC, 接口习惯与Class_PID一致, 直接替换
+        // 静止冻结：指令与实测都接近0时复位观测器（清z1/z2并输出0）。
         // 旋转/横移/单轮打滑时正解车速失真，ESO会把失真积分成虚假扰动，
         // 实测静止时z2≈-2m/s^2、凭空输出60~80N，触发摩擦圆饱和与"有的轮飞转有的不转"
         const bool vx_idle = (fabsf(Slope_Velocity_X.Get_Out() + vpx_inject) < 0.05f)
                           && (fabsf(Now_Velocity_X) < 0.08f);
+
         if (vx_idle)
         {
             LADRC_Velocity_X.Reset();
         }
         else
         {
-            // 一阶LADRC速度环（验证期）: 接口习惯与Class_PID一致, 直接替换
             LADRC_Velocity_X.Set_Target(Slope_Velocity_X.Get_Out() + vpx_inject);
             LADRC_Velocity_X.Set_Now(Now_Velocity_X);
             LADRC_Velocity_X.TIM_Adjust_PeriodElapsedCallback();
+        }
+
+        const bool vy_idle = (fabsf(Slope_Velocity_Y.Get_Out()) < 0.05f)
+                          && (fabsf(Now_Velocity_Y) < 0.08f);
+        if (vy_idle)
+        {
+            LADRC_Velocity_Y.Reset();
+        }
+        else
+        {
+            LADRC_Velocity_Y.Set_Target(Slope_Velocity_Y.Get_Out());
+            LADRC_Velocity_Y.Set_Now(Now_Velocity_Y);
+            LADRC_Velocity_Y.TIM_Adjust_PeriodElapsedCallback();
+        }
+
+        // 静止冻结: wz目标与实测都接近0时复位, 避免ESO把里程计横摆失真积分成虚假扰动
+        const bool wz_idle = (fabsf(Slope_Omega.Get_Out()) < 0.05f)
+                          && (fabsf(Now_Omega) < 0.08f);
+        if (wz_idle)
+        {
+            LADRC_Omega.Reset();
+        }
+        else
+        {
+            LADRC_Omega.Set_Target(Slope_Omega.Get_Out());
+            LADRC_Omega.Set_Now(Now_Omega);
+            LADRC_Omega.TIM_Adjust_PeriodElapsedCallback();
         }
 #else
         PID_Velocity_X.Set_Target(Slope_Velocity_X.Get_Out() + vpx_inject);
         PID_Velocity_X.Set_Now(Now_Velocity_X);
         PID_Velocity_X.TIM_Adjust_PeriodElapsedCallback();
-#endif
 
         PID_Velocity_Y.Set_Target(Slope_Velocity_Y.Get_Out());
         PID_Velocity_Y.Set_Now(Now_Velocity_Y);
         PID_Velocity_Y.TIM_Adjust_PeriodElapsedCallback();
 
-        PID_Omega.Set_Target(Slope_Omega.Get_Out()); // 使用斜坡目标，与X/Y速度环保持一致
+        PID_Omega.Set_Target(Slope_Omega.Get_Out());
         PID_Omega.Set_Now(Now_Omega);
         PID_Omega.TIM_Adjust_PeriodElapsedCallback();
+#endif
 
         float force_x, force_y, torque_omega;
 
-#if CHASSIS_VX_LOOP_LADRC
-        force_x = vx_idle ? 0.0f : LADRC_Velocity_X.Get_Out();
+#if CHASSIS_LOOP_LADRC
+        force_x      = vx_idle ? 0.0f : LADRC_Velocity_X.Get_Out();
+        force_y      = vy_idle ? 0.0f : LADRC_Velocity_Y.Get_Out();
+        torque_omega = wz_idle ? 0.0f : LADRC_Omega.Get_Out();
 #else
-        force_x = PID_Velocity_X.Get_Out();
-#endif
-        force_y = PID_Velocity_Y.Get_Out();
+        force_x      = PID_Velocity_X.Get_Out();
+        force_y      = PID_Velocity_Y.Get_Out();
         torque_omega = PID_Omega.Get_Out();
+#endif
 
         // 重力前馈姿态观测：车头抬起(上坡)→ROLL减小，逆时针转→YAW增大；
         // 底盘前后俯仰对应IMU ROLL(横装)，左右侧倾对应PITCH
@@ -1947,7 +1993,7 @@ void Class_Steering_Wheel_Chassis::TIM_Calculate_PeriodElapsedCallback(Enum_Spri
     }
     vofa_ch[16] = vofa_pw;                                                   //行进轮理论功率和W
     vofa_ch[17] = (vofa_pw > Max_Power_test) ? Max_Power_test / vofa_pw : 1.0f; //收缩系数,复现Power_Task
-#if CHASSIS_VX_LOOP_LADRC
+#if CHASSIS_LOOP_LADRC
     // LADRC验证通道: 输出力(限幅后)→力分配需求ch13-15可核对; z1跟踪ch2看观测器相位;
     // z2×整车质量即等效扰动力N, 坡道/滚阻/堵转时应有明显非零偏移
     vofa_ch[33] = LADRC_Velocity_X.Get_Out();                                //控制器输出力N
@@ -1980,8 +2026,13 @@ void Class_Steering_Wheel_Chassis::TIM_Calculate_PeriodElapsedCallback(Enum_Spri
 
     #if CHASSIS_DBG_EXPORT
     // 扩展调试快照（供 OpenOCD/SWD 导出，通道表见文件头 dbg_ext 定义处）
-    dbg_ext[0] = PID_Velocity_Y.Get_Out();                  //Y速度环输出力N
-    dbg_ext[1] = PID_Omega.Get_Out();                       //横摆力矩
+#if CHASSIS_LOOP_LADRC
+    dbg_ext[0] = LADRC_Velocity_Y.Get_Out();                //Y速度环输出力N(LADRC)
+    dbg_ext[1] = LADRC_Omega.Get_Out();                     //横摆力矩N·m(LADRC)
+#else
+    dbg_ext[0] = PID_Velocity_Y.Get_Out();                  //Y速度环输出力N(PID)
+    dbg_ext[1] = PID_Omega.Get_Out();                       //横摆力矩N·m(PID)
+#endif
     dbg_ext[2] = Target_Velocity_X;                         //原始目标Vx(斜坡前)
     dbg_ext[3] = Target_Velocity_Y;                         //原始目标Vy(斜坡前)
     dbg_ext[4] = Target_Omega;                              //原始目标Wz(斜坡前)
@@ -2000,6 +2051,10 @@ void Class_Steering_Wheel_Chassis::TIM_Calculate_PeriodElapsedCallback(Enum_Spri
     dbg_ext[18] = Motor_Steer_DM.Get_Now_Angle();           //前舵DM编码器原始角度(本体方向)
     dbg_ext[19] = -Motor_Steer_DM.Get_Now_Omega();          //前舵DM裸测速(α方向)
     dbg_ext[20] = Motor_Steer_DM.Get_MA600_Omega();         //前舵MA600磁编测速(α方向)
+#if CHASSIS_LOOP_LADRC
+    dbg_ext[21] = LADRC_Velocity_Y.Get_Z1();                //Y速度环z1观测速度m/s
+    dbg_ext[22] = LADRC_Velocity_Y.Get_Z2();                //Y速度环z2总扰动m/s^2
+#endif
     #endif
 
     Supercap.Set_Supercap_Control_Status(Supercap_Control_Status_ENABLE);
