@@ -76,34 +76,34 @@ void Chassis_Device_CAN1_Callback(Struct_CAN_Rx_Buffer *CAN_RxMessage)
 	can[0]++;
     switch (CAN_RxMessage->Header.Identifier)
     {
-        case (0x201): // 左后轮
+        case (0x201): // 2 组舵向（DJI ID 1）
         {
-            chariot.Chassis.Motor_Wheel[1].CAN_RxCpltCallback(CAN_RxMessage->Data);
+            chariot.Chassis.Motor_Steer[2].CAN_RxCpltCallback(CAN_RxMessage->Data);
         }
         break;
-        case (0x203): // 前轮
+        case (0x204): // 0 组 DM2325 反馈（Master ID）
         {
-            chariot.Chassis.Motor_Wheel[0].CAN_RxCpltCallback(CAN_RxMessage->Data);
+            chariot.Chassis.Motor_Steer_DM.CAN_RxCpltCallback(CAN_RxMessage->Data);
         }
         break;
-        case (0x205): // 右后轮
+        case (0x205): // 2 组行进（DJI ID 5）
         {
             chariot.Chassis.Motor_Wheel[2].CAN_RxCpltCallback(CAN_RxMessage->Data);
         }
         break;
-        case (0x204): // 前轮舵向
+        case (0x206): // 0 组行进（DJI ID 6）
         {
-            chariot.Chassis.Motor_Steer[0].CAN_RxCpltCallback(CAN_RxMessage->Data);
+            chariot.Chassis.Motor_Wheel[0].CAN_RxCpltCallback(CAN_RxMessage->Data);
         }
         break;
-        case (0x202): // 左后轮舵向
+        case (0x207): // 1 组行进（DJI ID 7）
+        {
+            chariot.Chassis.Motor_Wheel[1].CAN_RxCpltCallback(CAN_RxMessage->Data);
+        }
+        break;
+        case (0x208): // 1 组舵向（DJI ID 8）
         {
             chariot.Chassis.Motor_Steer[1].CAN_RxCpltCallback(CAN_RxMessage->Data);
-        }
-        break;
-        case (0x206): // 右后轮舵向
-        {
-            chariot.Chassis.Motor_Steer[2].CAN_RxCpltCallback(CAN_RxMessage->Data);
         }
         break;
         case (0x67): // 超电接收（与底盘同在CAN1）
@@ -134,19 +134,19 @@ void Chassis_Device_CAN3_Callback(Struct_CAN_Rx_Buffer *CAN_RxMessage)
 	can[2]++;
     switch (CAN_RxMessage->Header.Identifier)
     {
-        case(0xD1): // 左后轮磁编
-        {
-            chariot.Chassis.Motor_Steer[1].MA600_Data_Process(CAN_RxMessage);
-        }
-        break;
-        case(0xD2): // 前轮磁编
-        {
-            chariot.Chassis.Motor_Steer[0].MA600_Data_Process(CAN_RxMessage);
-        }
-        break;
-        case(0xD3): // 右后轮磁编
+        case(0xD1): // 2 组磁编（板号 1）
         {
             chariot.Chassis.Motor_Steer[2].MA600_Data_Process(CAN_RxMessage);
+        }
+        break;
+        case(0xD2): // 0 组磁编（板号 2）
+        {
+            chariot.Chassis.Motor_Steer_DM.MA600_Data_Process(CAN_RxMessage);
+        }
+        break;
+        case(0xD4): // 1 组磁编（板号 4）
+        {
+            chariot.Chassis.Motor_Steer[1].MA600_Data_Process(CAN_RxMessage);
         }
         break;
     }

@@ -78,6 +78,7 @@ public:
     inline void Set_Omega_O(float __Omega_O);
     inline void Set_Omega_C(float __Omega_C);
     inline void Set_Out_Max(float __Out_Max);
+    inline void Set_Z2_Max(float __Z2_Max);
     inline void Set_TD(Enum_LADRC_TD __TD);
     inline void Set_TD_Omega(float __TD_Omega);
     inline void Set_Target(float __Target);
@@ -111,6 +112,8 @@ protected:
     float Omega_C = 0.0f;
     // 输出限幅, 0为不限制
     float Out_Max = 0.0f;
+    // 扰动估计z2限幅(单位同z2), 0为不限制; 防止旋转/滑移工况下z2累积出虚假恒定力
+    float Z2_Max = 0.0f;
     // 计时器周期, s
     float T = 0.002f;
     // TD使能
@@ -300,6 +303,16 @@ inline void Class_LADRC::Set_Omega_C(float __Omega_C)
 inline void Class_LADRC::Set_Out_Max(float __Out_Max)
 {
     Out_Max = __Out_Max;
+}
+
+/**
+ * @brief 设定扰动估计z2限幅, 0为不限制
+ *
+ * @param __Z2_Max z2绝对值上限, 单位与z2一致(m/s^2)
+ */
+inline void Class_LADRC::Set_Z2_Max(float __Z2_Max)
+{
+    Z2_Max = (__Z2_Max < 0.0f) ? 0.0f : __Z2_Max;
 }
 
 /**

@@ -364,6 +364,16 @@
           <WinNumber>1</WinNumber>
           <ItemText>RTOS_Memory</ItemText>
         </Ww>
+        <Ww>
+          <count>43</count>
+          <WinNumber>1</WinNumber>
+          <ItemText>Single_Wheel_Test_Enable</ItemText>
+        </Ww>
+        <Ww>
+          <count>44</count>
+          <WinNumber>1</WinNumber>
+          <ItemText>Single_Wheel_Test_Target_Omega</ItemText>
+        </Ww>
       </WatchWindow1>
       <WatchWindow2>
         <Ww>

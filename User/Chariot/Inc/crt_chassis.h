@@ -1,4 +1,4 @@
-﻿/**
+/**
  * @file crt_chassis.h
  * @author cjw by wanghongxi
  * @brief 底盘
@@ -27,32 +27,48 @@
 
 /* Module switches ---------------------------------------------------------*/
 // 宏开关统一：1=启用，0=关闭（集中在此，保证头文件与源文件看到同一套配置）
+// >>> 新底盘阶段：所有依赖 IMU 的闭环/观测项一律关闭，待 IMU 标定后逐个打开 <<<
+// 行进轮指令屏蔽：1=三路3508行进轮输出恒为0（只调舵向阶段用），舵向C620不受影响
+#define CHASSIS_WHEEL_CMD_MUTE 0
 // 无遥控器DEBUG直连测试
 #define CHASSIS_DEBUG_DIRECT 0
-// 速度反馈旁路卡尔曼：1=仅用轮速里程计，0=卡尔曼融合
+// 速度反馈旁路卡尔曼：1=仅用轮速里程计(不依赖IMU)，0=卡尔曼融合(需IMU已标定)
 #define CHASSIS_BYPASS_KALMAN 1
 // 重力前馈：IMU姿态角前馈抵消坡度/侧倾重力分量；启用前须用OZONE确认dbg_imu_*符号
-#define CHASSIS_GRAVITY_FF 1
+#define CHASSIS_GRAVITY_FF 0
+// 坡道法向载荷修正：用IMU俯仰角把静载按坡度重新分配(前轮减载/后轮加载)，需IMU零偏已标定
+#define CHASSIS_SLOPE_LOAD_SHIFT 0
 // 功率测试插桩：触发式记录jt_pow_buf，经J-Link/OZONE导出后离线分析
 #define CHASSIS_POWER_TRACE 0
 // VOFA+ JustFloat串口流：UART7(PE7/PE8, 921600)，每2ms一帧，通道表见发送处注释
 #define CHASSIS_VOFA_TEST 1
+// 扩展调试通道：仅写入 RAM 供 OpenOCD/SWD 导出（不占 UART 带宽），通道表见 crt_chassis.cpp
+#define CHASSIS_DBG_EXPORT 1
 // 坡道堵转破锚摆振：检测堵转后注入X向方波强制舵向转位；参数与机理见本文件及
 // docs/chassis-uphill-deadlock.md §6。当前定位为缓坡起步辅助，陡坡起步改用换挡纯力推
 #define CHASSIS_WIGGLE_BREAKAWAY 0
 // IMU锚死打滑守卫：用IMU加速度去重力+漏极积分独立估计车速，识别"轮在转但车没动"的纯打滑，
 // 对空转轮收缩摩擦圆并清速度环积分，补TC在舵向误差接近0时的门控漏洞
-#define CHASSIS_IMU_STALL_GUARD 1
+#define CHASSIS_IMU_STALL_GUARD 0
 // 静止自锁(Y形刹车)状态机：松杆→冻结刹停→停稳计时→Y形锁，详见本文件
 #define CHASSIS_LOCK_BRAKE_FSM 1
 // 轮向进阶补偿：1=禁用(纯力分配扭矩)，0=启用(防超速阻尼+滚阻前馈)
-#define CHASSIS_DISABLE_FEEDFORWARD 0
+// 新底盘阶段先禁用：滚阻前馈系数 Dynamic_Resistance_Wheel_Current 是旧车实测值
+#define CHASSIS_DISABLE_FEEDFORWARD 1
+// 轮速29Hz陷波滤波：旧车C620霍尔估速抖动整定，换车后传动谐振频率必变，先关
+#define CHASSIS_WHEEL_NOTCH 0
+// 牵引力控制(打滑反馈收缩摩擦圆)：阈值与μN模型均为旧车整定，新底盘先关
+#define CHASSIS_TC 0
 // 运动中转位摩擦圆侧向预算：切向额度=μN·sqrt(1-(δ/δ_sat)²)，仅轮速>0.2m/s启用；
 // δ_sat待90°转弯测试标定
 #define CHASSIS_FRICTION_CIRCLE_LAT 0
-// X轴速度环控制器：1=一阶LADRC，0=原PID（见docs/ladrc-whitepaper.md 5.1节）
-#define CHASSIS_VX_LOOP_LADRC 0
-// b0标定模式：开环恒定力注入，OZONE触发，仅落地直行使用（见docs/ladrc-whitepaper.md 5.3节）
+// X轴速度环控制器：1=一阶LADRC，0=原PID
+// 验证期开启：VOFA同步追加[33]输出力[34]z1观测速度[35]z2总扰动三通道，
+// 判据见本文件 CHASSIS_VX_LOOP_LADRC 相关参数与Docs说明
+#define CHASSIS_VX_LOOP_LADRC 1
+// b0标定模式：开环恒定力注入，OZONE触发
+// 走B路线(不标定)：b0 直接取 1/m，靠地面匀速 ch[33]稳态≈11N / z2≈-0.3 反验传动增益k，
+// 该路径自带约37%滚阻偏差，收益不抵操作成本，故关闭；需要时改回1即可
 #define CHASSIS_B0_CALIB 0
 
 /* Includes ----------------------------------------------------------------*/
@@ -61,6 +77,7 @@
 #include "alg_fsm.h"
 #include "dvc_referee.h"
 #include "dvc_djimotor.h"
+#include "dvc_dmmotor.h"
 #include "dvc_lkmotor.h"
 // #include "alg_power_limit.h"
 #include "alg_new_power_limit.h"
@@ -74,18 +91,35 @@
 /* Exported macros ---------------------------------------------------------*/
 #define wheel_diameter 0.12f   // 驱动轮直径(m)，半径0.06m
 
-// ==================== 三舵轮几何参数（等腰三角：底边470mm、高450mm）====================
+// ==================== 三舵轮几何参数（等腰三角：底边532mm、高449mm）====================
 #define STEERING_WHEEL_NUM 3        // 舵轮数量：三个
 
-// 阻尼最小二乘阻尼系数λ：防止矩阵奇异。λ=0.3把Fx↔Wz耦合从61%降到6%，
-// 避免与偏航环形成正反馈自激；代价是力分配精度略降
-#define FORCE_ALLOC_DAMP_LAMBDA 0.3f
+// 阻尼最小二乘阻尼系数λ：防止矩阵奇异。λ过大→力分配精度下降，过小→Fx与Wz耦合自激。
+// 2027新车几何(底边532/高449)按同一耦合指标重新折算：λ=0.39时 G⁻¹ 归一化非对角
+// |Fx↔Wz| 最大约18%，与原车(底边470, λ=0.30)一致；底边增大使力臂从0.235→0.266。
+#define FORCE_ALLOC_DAMP_LAMBDA 0.39f
+// 速度估计ω列归一化特征长度(m)：ω项系数是长度量级(≈0.27m)，不归一化会被λ过度压制，
+// 实测架空旋转时轮速等效6.1rad/s而估计只有2.5rad/s，导致旋转环提前收力、轮子超速
+#define SPEED_EST_OMEGA_LEN 0.30f
 #define STEER_TURN_E0    0.10f   // 舵向误差下限(rad)：低于此值输出全部力
 #define STEER_TURN_E1    0.60f   // 舵向误差上限(rad)：高于此值输出最小力
 #define STEER_TURN_SMIN  0.6f    // 转位期间最小力比例：起步时保留60%扭矩，确保纯转向能转动
 #define STEER_TURN_RATE_DOWN  30.0f  // 力比例每秒最大下降速率
 #define STEER_TURN_RATE_UP    50.0f  // 力比例每秒最大上升速率（转位完成后快速恢复满扭矩）
 #define STEER_OUT_SLEW     3000.0f   // 舵向PID输出每2ms周期最大变化量（防抖动）
+// 舵向180°翻转滞回(rad)：另一侧比当前侧近出该裕度才翻转，避免小转速指令下
+// 目标在±90°边界来回翻转、导致行进轮目标轮速正负跳变（表现为忽快忽慢）
+#define STEER_FLIP_HYST    0.20f
+// 前舵静摩擦前馈(N·m)：角度误差>ON时沿误差方向叠加固定扭矩，顶过静摩擦消静差；
+// 误差<OFF或方向反转时撤除（滞回防抖）
+#define STEER_FF_TORQUE    0.8f
+#define STEER_FF_ON        0.03f
+#define STEER_FF_OFF       0.015f
+// 0组DM舵向扭矩变化率限制(N·m/2ms)：与行进轮TORQUE_SLEW同思路，舵向取更小值抑制回差极限环
+#define STEER_DM_TORQUE_SLEW  0.5f
+// 0组DM舵向静摩擦补偿扭矩(N·m)：实测舵轴静摩擦约1N·m，纯P+I在0.1rad残差时只有0.24N·m推不动。
+// 角度误差超过阈值时叠加该固定扭矩(方向随误差)，突破静摩擦后由PID接管
+#define STEER_DM_COULOMB_TORQUE  1.2f
 #define WHEEL_RADIUS_M     0.06f    // 驱动轮半径(m)
 
 // 摩擦圆侧向预算参数（CHASSIS_FRICTION_CIRCLE_LAT=1启用）：
@@ -126,14 +160,14 @@
 #define B0_CALIB_T_MAX    1.50f
 
 // 等腰三角形尺寸（单位 m）
-#define TRI_BASE_M    0.47f         // 底边长度：左右两个后轮的间距 470mm
-#define TRI_HEIGHT_M  0.45f         // 三角形高：后轮轴到前轮的距离 450mm
+#define TRI_BASE_M    0.532f        // 底边长度：左右两个后轮的间距 532mm
+#define TRI_HEIGHT_M  0.449f        // 三角形高：后轮轴到前轮的距离 449mm
 
 // 轮心相对"三角形质心"的安装坐标（单位 m），x 向左为正、y 向前为正
-// 质心位于后轮轴前方 高/3 = 0.15m
-#define POS_FRONT_FWD  ( TRI_HEIGHT_M * 2.0f / 3.0f)  // 前轮纵向位置 +0.30
-#define POS_REAR_FWD   (-TRI_HEIGHT_M / 3.0f)         // 后轮纵向位置 -0.15
-#define POS_REAR_LAT   ( TRI_BASE_M / 2.0f)           // 后轮横向偏移量 ±0.235
+// 质心位于后轮轴前方 高/3 = 0.150m
+#define POS_FRONT_FWD  ( TRI_HEIGHT_M * 2.0f / 3.0f)  // 前轮纵向位置 +0.299
+#define POS_REAR_FWD   (-TRI_HEIGHT_M / 3.0f)         // 后轮纵向位置 -0.150
+#define POS_REAR_LAT   ( TRI_BASE_M / 2.0f)           // 后轮横向偏移量 ±0.266
 
 // ==================== 实测重心标定（三秤支持力反算；未标定时保持0）====================
 // 秤读数(kg)：M0=前轮 M1=左后 M2=右后
@@ -173,6 +207,18 @@
 #define VEL_TO_RPM (1 / RPM_TO_VEL)            // 将轮子线速度(m/s)转换为转速(RPM)
 #define M2006_REDUCTION_RATIO 36.000000f     // 定义M2006电机的减速比
 #define M3508_REDUCTION_RATIO 15.76f     // 定义M3508电机的减速比
+
+/* ==================== 0 组（前轮）硬件替换 ==================== */
+// 前轮行进电机仍是 3508，实测减速比 17.203
+#define FRONT_WHEEL_REDUCTION_RATIO 17.203f
+// 前轮轮径实测 140mm(直径)，即半径 0.07m
+#define FRONT_WHEEL_RADIUS_M 0.07f
+// DM2325：电机 CAN ID = 0x04，Master ID = 0x204（旧前轮 C620 已移除）
+// DM2325 协议量程，按达妙上位机 PMAX/VMAX/TMAX 配置填写
+#define FRONT_DM2325_OMEGA_MAX 30.0f
+#define FRONT_DM2325_TORQUE_MAX 10.0f
+#define FRONT_DM2325_ANGLE_MAX PI
+
 #define MF7025_ENCODER_ANGLE 4096.0f         // 定义MF7025电机编码器每圈脉冲数
 
 #define RAD_TO_4096 (4096.0f / PI / 2.0f)      // 将弧度值转换为编码器计数值
@@ -478,6 +524,50 @@ protected:
  *
  */
 // 舵轮
+/**
+ * @brief 0 组舵向前轮：DM2325 + 外置磁编
+ *        外磁编做绝对角度环，输出目标速度给 DM2325 内部速度环。
+ */
+class Class_Chassis_Steer_DM2325 : public Class_DM_Motor
+{
+public:
+    // 初始化直接复用 Class_DM_Motor::Init，不再包一层
+    // 当前 DJI 控制方式，用于 TIM_PID 内部选择开环/速度/角度/双环
+    Enum_DJI_Motor_Control_Method Control_Method = DJI_Motor_Control_Method_OPENLOOP;
+
+    inline Enum_MA600_Status Get_MA600_Status() { return MA600_Status; }
+    inline float Get_Now_Zero_Offset_Radian() { return Zero_Offset_Radian; }
+    inline float Get_Zero_Position() { return Zero_Position; }
+    // 磁编测速(α方向)，用于对比DM内置测速噪声
+    inline float Get_MA600_Omega() { return (-MA600_Data.Omega); }
+    void Set_Zero_Position(float __Zero_Position);
+
+    void TIM_PID_PeriodElapsedCallback() override;
+    void TIM_Alive_PeriodElapsedCallback_MA600();
+    void MA600_Data_Process(Struct_CAN_Rx_Buffer *CAN_RxMessage);
+
+protected:
+    // 速度反馈一阶低通状态（DM内置编码器含约1.3rad/s噪声，fc≈20Hz@2ms, α=0.20）
+    float Omega_LPF = 0.0f;
+    // 扭矩斜率限制的上一周期值
+    float Torque_Prev = 0.0f;
+    struct
+    {
+        float Single_Radian;
+        float Multi_Radian;
+        float Omega;
+    } MA600_Data;
+
+    uint32_t MA_Flag = 0;
+    uint32_t MA_Pre_Flag = 0;
+    float Zero_Position = 0.0f;
+    float Zero_Offset_Radian = 0.0f;
+    Enum_MA600_Status MA600_Status = MA600_Status_DISABLE;
+};
+
+/**
+ * @brief 三舵轮底盘：0 组 DM2325，1/2 组 C620 + MA600
+ */
 class Class_Steering_Wheel_Chassis
 {
 public:
@@ -509,7 +599,71 @@ public:
     // 舵轮：[0]前(居中) [1]左后 [2]右后
     Class_DJI_Motor_C620 Motor_Wheel[STEERING_WHEEL_NUM];
     Class_DJI_Motor_C620_Steer Motor_Steer[STEERING_WHEEL_NUM];
+    // 0 组前轮舵向：DM2325 + 外置磁编
+    Class_Chassis_Steer_DM2325 Motor_Steer_DM;
+    // 每轮独立轮径：0 组前轮替换后单独标定，1/2 组沿用旧值
+    float Wheel_Radius[STEERING_WHEEL_NUM] = {FRONT_WHEEL_RADIUS_M, WHEEL_RADIUS_M, WHEEL_RADIUS_M};
     float steer_out_last[STEERING_WHEEL_NUM] = {0.0f, 0.0f, 0.0f};
+
+    // 0 组前轮走 DM2325，1/2 组保持原 C620 + MA600；下面按索引统一入口
+    inline void Steer_Set_Method(uint8_t i, Enum_DJI_Motor_Control_Method m)
+    {
+        if (i == 0)
+        {
+            // DM2325 保持使能，靠 Control_Method 在 TIM_PID 内分流；
+            // 开环等同原 C620：输出 0 扭矩，绝不能发失能帧（失能会松开舵向）
+            Motor_Steer_DM.Control_Method = m;
+            Motor_Steer_DM.Set_DM_Control_Status(DM_Motor_Control_Status_ENABLE);
+            if (m == DJI_Motor_Control_Method_OPENLOOP)
+            {
+                Motor_Steer_DM.Set_Target_Omega(0.0f);
+                Motor_Steer_DM.Set_Target_Torque(0.0f);
+            }
+        }
+        else { Motor_Steer[i].Set_DJI_Motor_Control_Method(m); }
+    }
+    inline void Steer_Clear_Integral(uint8_t i)
+    {
+        if (i == 0) { Motor_Steer_DM.PID_Angle.Set_Integral_Error(0.0f); Motor_Steer_DM.PID_Omega.Set_Integral_Error(0.0f); }
+        else { Motor_Steer[i].PID_Omega.Set_Integral_Error(0.0f); Motor_Steer[i].PID_Angle.Set_Integral_Error(0.0f); }
+    }
+    inline float Steer_Get_Angle(uint8_t i) { return (i == 0) ? Motor_Steer_DM.Get_Now_Zero_Offset_Radian() : Motor_Steer[i].Get_Now_Zero_Offset_Radian(); }
+    inline float Steer_Get_Target_Angle(uint8_t i) { return (i == 0) ? Motor_Steer_DM.Get_Target_Angle() : Motor_Steer[i].Get_Target_Radian(); }
+    inline void Steer_Set_Target(uint8_t i, float a) { if (i == 0) Motor_Steer_DM.Set_Target_Angle(a); else Motor_Steer[i].Set_Target_Radian(a); }
+    inline void Steer_Set_Transform(uint8_t i, float a) { if (i == 0) { (void)a; } else Motor_Steer[i].Set_Transform_Radian(a); }
+    inline void Steer_Set_Out(uint8_t i, float o)
+    {
+        if (i == 0)
+        {
+            // DM2325 无电流输出量，开环 0 输出时保持使能并补发一帧 0 扭矩，覆盖上周期残留扭矩
+            if (o == 0.0f)
+            {
+                Motor_Steer_DM.Set_Target_Omega(0.0f);
+                Motor_Steer_DM.Set_Target_Torque(0.0f);
+                Motor_Steer_DM.TIM_PID_PeriodElapsedCallback();
+            }
+        }
+        else Motor_Steer[i].Set_Out(o);
+    }
+    inline float Steer_Get_Out(uint8_t i) { return (i == 0) ? 0.0f : Motor_Steer[i].Get_Out(); }
+    inline void Steer_ReOutput(uint8_t i) { if (i != 0) Motor_Steer[i].ReOutput(); }
+    inline void Steer_Disable(uint8_t i)
+    {
+        if (i == 0)
+        {
+            // 0 组与 C620 一致：不收使能，只回开环并补发 0 扭矩帧（DM 无抱闸，0 扭矩即空轴）
+            Motor_Steer_DM.Control_Method = DJI_Motor_Control_Method_OPENLOOP;
+            Motor_Steer_DM.Set_Target_Omega(0.0f);
+            Motor_Steer_DM.Set_Target_Torque(0.0f);
+            Motor_Steer_DM.TIM_PID_PeriodElapsedCallback();
+        }
+        else Motor_Steer[i].Disable();
+    }
+    inline Enum_MA600_Status Steer_Get_MA600(uint8_t i) { return (i == 0) ? Motor_Steer_DM.Get_MA600_Status() : Motor_Steer[i].Get_MA600_Status(); }
+    inline void Steer_TIM_PID(uint8_t i) { if (i == 0) Motor_Steer_DM.TIM_PID_PeriodElapsedCallback(); else Motor_Steer[i].TIM_PID_PeriodElapsedCallback(); }
+    inline void Steer_MA600_Process(uint8_t i, Struct_CAN_Rx_Buffer *r) { if (i == 0) Motor_Steer_DM.MA600_Data_Process(r); else Motor_Steer[i].MA600_Data_Process(r); }
+    inline void Steer_Alive(uint8_t i) { if (i == 0) Motor_Steer_DM.TIM_Alive_PeriodElapsedCallback_MA600(); else Motor_Steer[i].TIM_Alive_PeriodElapsedCallback_MA600(); }
+    inline void Steer_CAN_Rx(uint8_t i, uint8_t *d) { if (i == 0) Motor_Steer_DM.CAN_RxCpltCallback(d); else Motor_Steer[i].CAN_RxCpltCallback(d); }
 
     // 随动环
     // Class_PID Chassis_Follow_PID_Angle;
@@ -651,8 +805,11 @@ protected:
                                                                   0.21f};
     // 轮向电机摩擦阻力连续化的角速度阈值
     float Wheel_Resistance_Omega_Threshold = 1.0f;
-    // 防单轮超速系数
-    float Wheel_Speed_Limit_Factor = 0.0f;
+    // 防单轮超速系数(N·m per rad/s)：实测轮速超目标时按此系数回拉轮端扭矩，
+    // 抑制打滑/架空时的单轮飞转（0=关闭）。0.02时超速30rad/s约产生0.6N·m回拉
+    float Wheel_Speed_Limit_Factor = 0.02f;
+    // 超速切断裕度(rad/s)：实测超目标该值以上且同向时，直接取消该轮驱动力矩
+    float WHEEL_OVERSPEED_MARGIN = 3.0f;
 
 #if CHASSIS_B0_CALIB
     // b0标定状态（OZONE观察: Trigger置1启动; State 0空闲/1预稳/2施力/3完成; Est为b0估计结果）

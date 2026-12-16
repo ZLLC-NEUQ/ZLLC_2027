@@ -1502,9 +1502,10 @@ void Class_Chariot::TIM50ms_Alive_PeriodElapsedCallback()
     {
         wheel.TIM_Alive_PeriodElapsedCallback();
     }
-    for (auto &steer : Chassis.Motor_Steer)
+    Chassis.Motor_Steer_DM.TIM_Alive_PeriodElapsedCallback_MA600();
+    for (uint8_t i = 1; i < STEERING_WHEEL_NUM; i++)
     {
-        steer.TIM_Alive_PeriodElapsedCallback_MA600();
+        Chassis.Motor_Steer[i].TIM_Alive_PeriodElapsedCallback_MA600();
     }
     Boardc_BMI.TIM1msMod50_Alive_PeriodElapsedCallback();
     if (mod50_mod3 % 3 == 0)

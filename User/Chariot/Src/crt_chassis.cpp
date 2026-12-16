@@ -1,4 +1,4 @@
-﻿/**
+/**
  * @file crt_chassis.cpp
  * @author cjw
  * @brief 底盘
@@ -51,14 +51,37 @@ uint8_t jt_pow_full = 0;
  *       [7..9]舵向角a0..a2(rad) [10..12]轮轴角速度(rad/s) [13..15]力分配需求N
  *       [16]行进轮理论功率和W [17]功率收缩系数 [18..20]限制后轮端力N(车体系，正=沿舵向推车)
  *       [21]超电实测功率W [22..24]转子扭矩反馈N·m [25]摆振状态 [26]摆振注入量m/s
- *       [27]守卫状态 [28]守卫前向速度估计 [29]侧向速度估计 [30..32]逐轮守卫收缩因子 */
+ *       [27]守卫状态 [28]守卫前向速度估计 [29]侧向速度估计 [30..32]逐轮守卫收缩因子
+ *       LADRC验证期(CHASSIS_VX_LOOP_LADRC=1)追加:
+ *       [33]LADRC输出力N [34]z1观测速度m/s [35]z2总扰动m/s^2 */
 
+// LADRC验证期多3通道: 帧长136B→148B, 921600baud下1.61ms/帧 < 2ms周期, 仍可满速发送
+#if CHASSIS_VX_LOOP_LADRC
+#define VOFA_CH_NUM 36
+#else
 #define VOFA_CH_NUM 33
+#endif
 #define VOFA_FRAME_LEN (VOFA_CH_NUM * 4 + 4)
 static uint8_t vofa_frame[2][VOFA_FRAME_LEN];
 static float vofa_ch[VOFA_CH_NUM];
 static uint8_t vofa_sel = 0;
 static float vofa_t = 0.0f;
+#endif
+
+#if CHASSIS_DBG_EXPORT
+/* 扩展调试通道：仅把数值写到 RAM，由 OpenOCD 经 SWD 读取（不占 UART 带宽，
+ * 因此通道数不受 JustFloat 帧长限制）。采集脚本：Tools/openocd_sample.py
+ * 通道：[0]Y速度环输出力N [1]横摆力矩
+ *       [2..4]原始目标Vx/Vy/Wz(斜坡前，与遥控指令对应)
+ *       [5..7]舵向目标角a0..a2(rad) [8..10]目标轮速rad/s [11]当前功率W
+ *       [12]前舵DM2325扭矩指令N·m [13]前舵扭矩反馈N·m
+ *       [14]前舵MOS温度℃ [15]前舵绕组温度℃
+ *       [16..17]左后/右后舵向C620输出(电流指令)
+ *       [18]前舵DM编码器原始角度(本体方向,rad,16位) [19]前舵DM裸测速(α方向,rad/s)
+ *       [20]前舵MA600磁编测速(α方向,rad/s)
+ *       （[18]~[20]用于对比磁编角度/DM编码器角度、定位抖动来源，不参与控制） */
+#define DBG_EXT_NUM 21
+float dbg_ext[DBG_EXT_NUM];
 #endif
 
 /**
@@ -136,6 +159,137 @@ float Chassis_Speed_Kalman_R[36] = {15.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, // Vx
                                     0.0f, 0.0f, 0.0f, 0.0f, 5.0f, 0.0f,  // 逆解算出的角速度
                                     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.3f}; // 陀螺仪的角速度
 
+
+/**
+ * @brief 0 组舵向 DM2325：外磁编角度环 + DM 内部速度环
+ */
+void Class_Chassis_Steer_DM2325::Set_Zero_Position(float __Zero_Position)
+{
+    Zero_Position = Normalize_Angle_Radian_PI_to_PI(__Zero_Position);
+}
+
+void Class_Chassis_Steer_DM2325::TIM_PID_PeriodElapsedCallback()
+{
+    if (DM_Motor_Control_Status != DM_Motor_Control_Status_ENABLE)
+    {
+        return;
+    }
+
+    switch (Control_Method)
+    {
+        case (DJI_Motor_Control_Method_OPENLOOP):
+        {
+            // 开环：与原 C620 一致，保持使能、目标速度与目标扭矩均为 0
+            Set_Target_Omega(0.0f);
+            Set_Target_Torque(0.0f);
+        }
+        break;
+        case (DJI_Motor_Control_Method_TORQUE):
+        {
+            // 扭矩直控：目标扭矩由外部写入，此处不再覆盖
+        }
+        break;
+        case (DJI_Motor_Control_Method_OMEGA):
+        {
+            // 仅速度环 -> 扭矩
+            // DM本体正方向与外磁编α正方向相反，反馈取反后再进PID，输出扭矩再取反回DM方向
+            // DM回传速度=转子/25（内置），输出轴速度=转子/17.75（外置），故×25/17.75=1.408 还原到输出轴系
+            // 速度反馈一阶低通(α=0.20, fc≈20Hz@2ms)，抑制DM编码器约1.3rad/s噪声
+            // 注：二阶Butterworth 20Hz因10Hz处相位滞后近-90°导致速度环10Hz极限环自激，已回退一阶
+            Omega_LPF += 0.20f * (-Get_Now_Omega() * (25.0f / 17.75f) - Omega_LPF);
+            PID_Omega.Set_Target(Target_Omega);
+            PID_Omega.Set_Now(Omega_LPF);
+            PID_Omega.TIM_Adjust_PeriodElapsedCallback();
+
+            Set_Target_Torque(-PID_Omega.Get_Out());
+        }
+        break;
+        case (DJI_Motor_Control_Method_AGV_MODE):
+        case (DJI_Motor_Control_Method_ANGLE):
+        default:
+        {
+            // 外磁编绝对角度环 -> 目标输出轴速度
+            PID_Angle.Set_Target(Target_Angle);
+            PID_Angle.Set_Now(Zero_Offset_Radian);
+            PID_Angle.TIM_Adjust_PeriodElapsedCallback();
+
+            // 代码内速度环 -> 扭矩，MIT 帧里 kp/kd 保持 0，只发扭矩
+            // DM本体正方向与外磁编α正方向相反：速度反馈取反后再进PID，输出扭矩再取反回DM方向，
+            // 否则速度环是正反馈（实测磁编微分与Get_Now_Omega相关系数-0.54），表现为舵轴持续抖动/跑飞
+            float target_omega = PID_Angle.Get_Out();
+            Set_Target_Omega(target_omega);
+            PID_Omega.Set_Target(target_omega);
+            // 反馈先转到α方向、换算到输出轴系(×25/17.75)并做一阶低通(α=0.20, fc≈20Hz@2ms)
+            Omega_LPF += 0.20f * (-Get_Now_Omega() * (25.0f / 17.75f) - Omega_LPF);
+            PID_Omega.Set_Now(Omega_LPF);
+            PID_Omega.TIM_Adjust_PeriodElapsedCallback();
+
+            // 静摩擦补偿：存在角度误差时叠加固定扭矩(方向随误差)，否则残差0.1rad时
+            // PID只有0.24N·m，顶不过舵轴约1N·m的静摩擦，会永久停在差5°的位置
+            float tq_alpha = PID_Omega.Get_Out();
+            float ang_err = Normalize_Angle_Radian_PI_to_PI(Target_Angle - Zero_Offset_Radian);
+            if (fabsf(ang_err) > 0.02f)
+            {
+                tq_alpha += copysignf(STEER_DM_COULOMB_TORQUE, ang_err);
+            }
+            Set_Target_Torque(-tq_alpha);
+        }
+        break;
+    }
+
+    // 扭矩变化率限制：与行进轮 TORQUE_SLEW 同思路，抑制传动链回差/负载引起的极限环
+    // 放在分支之后统一处理，开环/速度/双环三种模式都受保护
+    {
+        float tq = Get_Target_Torque();
+        float dtq = tq - Torque_Prev;
+        if (dtq > STEER_DM_TORQUE_SLEW)
+        {
+            tq = Torque_Prev + STEER_DM_TORQUE_SLEW;
+        }
+        else if (dtq < -STEER_DM_TORQUE_SLEW)
+        {
+            tq = Torque_Prev - STEER_DM_TORQUE_SLEW;
+        }
+        Torque_Prev = tq;
+        Set_Target_Torque(tq);
+    }
+
+    Class_DM_Motor::TIM_PID_PeriodElapsedCallback();
+}
+
+void Class_Chassis_Steer_DM2325::TIM_Alive_PeriodElapsedCallback_MA600()
+{
+    if (MA_Flag == MA_Pre_Flag)
+    {
+        MA600_Status = MA600_Status_DISABLE;
+        PID_Angle.Set_Integral_Error(0.0f);
+        PID_Omega.Set_Integral_Error(0.0f);
+    }
+    else
+    {
+        MA600_Status = MA600_Status_ENABLE;
+    }
+    MA_Pre_Flag = MA_Flag;
+
+    Class_DM_Motor::TIM_Alive_PeriodElapsedCallback();
+}
+
+void Class_Chassis_Steer_DM2325::MA600_Data_Process(Struct_CAN_Rx_Buffer *CAN_RxMessage)
+{
+    MA_Flag++;
+
+    int16_t temp_Single_Radian = CAN_RxMessage->Data[2] << 8 | CAN_RxMessage->Data[1];
+    int16_t temp_Multi_Radian  = CAN_RxMessage->Data[4] << 8 | CAN_RxMessage->Data[3];
+    int16_t temp_Omega         = CAN_RxMessage->Data[6] << 8 | CAN_RxMessage->Data[5];
+
+    MA600_Data.Single_Radian = -temp_Single_Radian / 100.0f;
+    MA600_Data.Multi_Radian  = -temp_Multi_Radian / 100.0f;
+    MA600_Data.Omega         = -temp_Omega / 100.0f;
+
+    float delta_rad = MA600_Data.Single_Radian - Zero_Position;
+    Zero_Offset_Radian = Normalize_Angle_Radian_PI_to_PI(delta_rad);
+}
+
 /**
  * @brief 底盘初始化
  *
@@ -152,9 +306,10 @@ void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity
     Omega_Max = __Omega_Max;
     Steer_Power_Ratio = __Steer_Power_Ratio;
 
-    // 斜坡函数：控制周期2ms；X/Y加减速0.05，角速度0.08（加长斜坡平滑转向瞬态）
-    Slope_Velocity_X.Init(0.05f, 0.05f);
-    Slope_Velocity_Y.Init(0.05f, 0.05f);
+    // 斜坡函数：控制周期2ms；X/Y加减速0.010(≈5m/s²，略高于150N/36kg≈4.2m/s²的物理上限，
+    // 避免目标速度跑得比车能跟的快、导致速度环长期贴限幅)；角速度0.08（加长斜坡平滑转向瞬态）
+    Slope_Velocity_X.Init(0.010f, 0.010f);
+    Slope_Velocity_Y.Init(0.010f, 0.010f);
     Slope_Omega.Init(0.08f, 0.08f);
     // 状态机初始化（均在2ms控制周期内tick）
     Wiggle_Breakaway.Init();
@@ -167,30 +322,44 @@ void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity
         Motor_Wheel[i].PID_Omega.Init(800.0f, 0.0f, 0.0f, 0.0f, Motor_Wheel[i].Get_Output_Max(), Motor_Wheel[i].Get_Output_Max());
     }
     #ifdef AGV
-    // 轮向电机ID（拨码：左后1→201，前3→203，右后5→205）
-    Motor_Wheel[1].Init(&hfdcan1, DJI_Motor_ID_0x201, DJI_Motor_Control_Method_OPENLOOP, M3508_REDUCTION_RATIO);
-    Motor_Wheel[0].Init(&hfdcan1, DJI_Motor_ID_0x203, DJI_Motor_Control_Method_OPENLOOP, M3508_REDUCTION_RATIO);
+    // 轮向/舵向大疆ID（0组行进6、1组行进7、2组行进5；1组舵向8、2组舵向1；0组舵向为DM 0x04）
+    Motor_Wheel[0].Init(&hfdcan1, DJI_Motor_ID_0x206, DJI_Motor_Control_Method_OPENLOOP, FRONT_WHEEL_REDUCTION_RATIO);
+    Motor_Wheel[1].Init(&hfdcan1, DJI_Motor_ID_0x207, DJI_Motor_Control_Method_OPENLOOP, M3508_REDUCTION_RATIO);
     Motor_Wheel[2].Init(&hfdcan1, DJI_Motor_ID_0x205, DJI_Motor_Control_Method_OPENLOOP, M3508_REDUCTION_RATIO);
 
-    // 舵向电机PID与ID（拨码：左后2→202，前4→204，右后6→206）
-    // 角度环Ki=3：在稳态残差时持续积分，顶破静摩擦死区
-    Motor_Steer[0].PID_Angle.Init(28.0f, 3.0f, 0.0f, 0.0f, Motor_Steer[0].Get_Output_Max(), Motor_Steer[0].Get_Output_Max());
-    Motor_Steer[0].PID_Omega.Init(1000.0f, 0.0f, 0.0f, 0.0f, 8000, Motor_Steer[0].Get_Output_Max());
-    Motor_Steer[0].Init(&hfdcan1, DJI_Motor_ID_0x204, DJI_Motor_Control_Method_AGV_MODE, 8.0f);
+    // 0 组舵向：DM2325 MIT 框架，代码内跑角度+速度双环，只下发扭矩
+    Motor_Steer_DM.Init(&hfdcan1, DM_Motor_ID_0x04, DM_Motor_Control_Method_MIT_POSITION,
+                        FRONT_DM2325_OMEGA_MAX, FRONT_DM2325_TORQUE_MAX, FRONT_DM2325_ANGLE_MAX);
+    Motor_Steer_DM.Set_MIT_K_P(0.0f);
+    Motor_Steer_DM.Set_MIT_K_D(0.0f);
 
+    // 0组舵向整定：速度反馈已换算到输出轴系(×25/17.75=1.408)，故Kp按输出轴口径重标。
+    // Kp扫描实测U形: 0.50(1.29/0.44)、0.64(1.13/0.37)、0.80(1.72/1.19)，0.64为谷底最优。
+    //   角度环 Kp=10、限幅6rad/s；速度环 Kp=0.64、Ki=0.08(限0.6N·m)、死区0.15、限幅5N·m
+    Motor_Steer_DM.PID_Angle.Init(10.0f, 0.2f, 0.0f, 0.0f, 6.0f, 6.0f,
+                                  0.0f, 0.0f, 0.0f, 0.002f);
+
+    Motor_Steer_DM.PID_Omega.Init(0.64f, 0.08f, 0.0f, 0.0f, 0.6f, 5.0f,
+                                  0.0f, 0.0f, 0.0f, 0.002f, 0.15f);
+
+    // 1/2 组舵向保持 C620 + MA600
     // 左后轮减速箱偏涩，Ki=3用于顶破静摩擦死区；若出现小幅振荡则回2.0
     Motor_Steer[1].PID_Angle.Init(28.0f, 3.0f, 0.0f, 0.0f, Motor_Steer[1].Get_Output_Max(), Motor_Steer[1].Get_Output_Max());
     Motor_Steer[1].PID_Omega.Init(1000.0f, 0.0f, 0.0f, 0.0f, 8000, Motor_Steer[1].Get_Output_Max());
-    Motor_Steer[1].Init(&hfdcan1, DJI_Motor_ID_0x202, DJI_Motor_Control_Method_AGV_MODE, 8.0f);
+    Motor_Steer[1].Init(&hfdcan1, DJI_Motor_ID_0x208, DJI_Motor_Control_Method_AGV_MODE, 8.0f);
 
     Motor_Steer[2].PID_Angle.Init(28.0f, 3.0f, 0.0f, 0.0f, Motor_Steer[2].Get_Output_Max(), Motor_Steer[2].Get_Output_Max());
     Motor_Steer[2].PID_Omega.Init(1000.0f, 0.0f, 0.0f, 0.0f, 8000, Motor_Steer[2].Get_Output_Max());
-    Motor_Steer[2].Init(&hfdcan1, DJI_Motor_ID_0x206, DJI_Motor_Control_Method_AGV_MODE, 8.0f);
+    Motor_Steer[2].Init(&hfdcan1, DJI_Motor_ID_0x201, DJI_Motor_Control_Method_AGV_MODE, 8.0f);
 
     // 舵向零点：各轮摆到机械正前方时读取的Single_Radian
-    Motor_Steer[0].Set_Zero_Position(-1.62f);
-    Motor_Steer[1].Set_Zero_Position(-0.26f);
-    Motor_Steer[2].Set_Zero_Position(-2.48f);
+    // 新零点 = 摆正时读到的 Zero_Position + Zero_Offset_Radian：
+    //   0组 -1.62 + 2.45  = 0.83
+    //   1组 -0.26 - 1.91  = -2.17
+    //   2组 -2.48 - 1.633 = -4.113 -> 归一化 +2.17
+    Motor_Steer_DM.Set_Zero_Position(0.83f);
+    Motor_Steer[1].Set_Zero_Position(-2.17f);
+    Motor_Steer[2].Set_Zero_Position(2.17f);
 
     // 三个舵轮安装位置（m，相对三角形质心；x向左为正、y向前为正）
     Wheel_Pos_X[0] = 0.0f;          Wheel_Pos_Y[0] = POS_FRONT_FWD;   // 前轮居中
@@ -227,17 +396,24 @@ void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity
         Wheel_Traction_MU[w] = mu_m[w];
     }    
     // 驱动轮滚动方向符号（机械相关，首次通电逐个核对，反向改-1）
-    Wheel_Roll_Sign[0] = 1.0f;
+    // 2026-12-13实测：0组(前轮)、2组(右后)与原假设相反
+    Wheel_Roll_Sign[0] = -1.0f;
     Wheel_Roll_Sign[1] = 1.0f;
-    Wheel_Roll_Sign[2] = -1.0f;
+    Wheel_Roll_Sign[2] = 1.0f;
     #endif
 
     // X速度环：输出摩擦力；Kp=75使力快速顶到摩擦圆上限，限幅170N贴近总摩擦圆176N，
     // 打滑由f_lim逐轮钳位+滑轮降权兜底
     PID_Velocity_X.Init(75.0f, 60.0f, 0.0f, 0.0f, 30.0f, 170.0f, 0.0f, 0.0f, 0.15f, 0.002f);
 
-    // 一阶LADRC：b0=1/整车质量=1/36.062kg=0.02773；观测器带宽40、控制器带宽15，限幅150N
-    LADRC_Velocity_X.Init(LADRC_Order_1, 0.02773f, 40.0f, 15.0f, 150.0f, 0.002f);
+    // 一阶LADRC：b0=1/整车质量=1/36.062kg=0.02773；限幅150N
+    // 带宽按Step0架空数据下调(原wo=40/wc=15)：架空时正解算车速逐拍跳变0.16~0.22m/s，
+    // 力纹波≈(wc/b0)×测速噪声，wc=15时已到27~30N并反复顶满±150N。
+    // 先取wo=25/wc=8上地面，确认里程计干净后再逐步提回10~15
+    LADRC_Velocity_X.Init(LADRC_Order_1, 0.02773f, 25.0f, 8.0f, 150.0f, 0.002f);
+    // 扰动估计z2限幅4m/s^2(≈144N)：旋转/单轮打滑时正解车速失真，z2会累积出不存在的
+    // 恒定扰动(实测达-2m/s^2→凭空输出60~80N)，限幅后可显著减小虚假恒力
+    LADRC_Velocity_X.Set_Z2_Max(4.0f);
 
     // Y速度环：输出摩擦力；Ki=60用于低速尾段顶过滚阻收尾，积分分离阈值0.15防超调，
     // Kp=75/限幅170N与X环一致
@@ -268,7 +444,7 @@ void Class_Steering_Wheel_Chassis::Speed_Resolution()
     uint8_t Encoder_Offline_Flag = 0;
     for (uint8_t i = 0; i < STEERING_WHEEL_NUM; i++)
     {
-        if (Motor_Steer[i].Get_MA600_Status() == MA600_Status_DISABLE)
+        if (Steer_Get_MA600(i) == MA600_Status_DISABLE)
         {
             Encoder_Offline_Flag = 1;
         }
@@ -281,10 +457,9 @@ void Class_Steering_Wheel_Chassis::Speed_Resolution()
             Motor_Wheel[i].PID_Omega.Set_Integral_Error(0.0f);
             Motor_Wheel[i].Set_Out(0.0f);
 
-            Motor_Steer[i].Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_OPENLOOP);
-            Motor_Steer[i].PID_Omega.Set_Integral_Error(0.0f);
-            Motor_Steer[i].PID_Angle.Set_Integral_Error(0.0f);
-            Motor_Steer[i].Set_Out(0.0f);
+            Steer_Set_Method(i, DJI_Motor_Control_Method_OPENLOOP);
+            Steer_Clear_Integral(i);
+            Steer_Set_Out(i, 0.0f);
         }
         return;
     }
@@ -300,10 +475,9 @@ void Class_Steering_Wheel_Chassis::Speed_Resolution()
                 Motor_Wheel[i].PID_Omega.Set_Integral_Error(0.0f);
                 Motor_Wheel[i].Set_Out(0.0f);
 
-                Motor_Steer[i].Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_OPENLOOP);
-                Motor_Steer[i].PID_Omega.Set_Integral_Error(0.0f);
-                Motor_Steer[i].PID_Angle.Set_Integral_Error(0.0f);
-                Motor_Steer[i].Set_Out(0.0f);
+                Steer_Set_Method(i, DJI_Motor_Control_Method_OPENLOOP);
+                Steer_Clear_Integral(i);
+                Steer_Set_Out(i, 0.0f);
             }
             break;
         }
@@ -334,10 +508,10 @@ void Class_Steering_Wheel_Chassis::Speed_Resolution()
                     for (uint8_t i = 0; i < STEERING_WHEEL_NUM; i++)
                     {
                         Motor_Wheel[i].Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_OMEGA);
-                        Motor_Steer[i].Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_AGV_MODE);
+                        Steer_Set_Method(i, DJI_Motor_Control_Method_AGV_MODE);
 
                         // 轮子不滚，舵向就近转到自锁角（优劣弧处理，避免原地多转半圈）
-                        float Now_Angle = Motor_Steer[i].Get_Now_Zero_Offset_Radian();
+                        float Now_Angle = Steer_Get_Angle(i);
                         float delta_Angle = Normalize_Angle_Radian_PI_to_PI(Lock_Angle[i] - Now_Angle);
                         if (delta_Angle > PI / 2.0f)
                         {
@@ -348,12 +522,12 @@ void Class_Steering_Wheel_Chassis::Speed_Resolution()
                             delta_Angle += PI;
                         }
 
-                        Motor_Steer[i].Set_Target_Radian(Now_Angle + delta_Angle);
-                        Motor_Steer[i].Set_Transform_Radian(Now_Angle);
+                        Steer_Set_Target(i, Now_Angle + delta_Angle);
+                        Steer_Set_Transform(i, Now_Angle);
                         Motor_Wheel[i].Set_Target_Omega_Radian(0.0f);
 
                         Motor_Wheel[i].TIM_PID_PeriodElapsedCallback();
-                        Motor_Steer[i].TIM_PID_PeriodElapsedCallback();
+                        Steer_TIM_PID(i);
                     }
                     break;
                 }
@@ -372,7 +546,7 @@ void Class_Steering_Wheel_Chassis::Speed_Resolution()
             for (uint8_t i = 0; i < STEERING_WHEEL_NUM; i++)
             {
                 Motor_Wheel[i].Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_OMEGA);
-                Motor_Steer[i].Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_AGV_MODE);
+                Steer_Set_Method(i, DJI_Motor_Control_Method_AGV_MODE);
 
                 // 三舵轮逆运动学：自转在轮心处产生速度分量
                 // 俯视逆时针自转时，轮心(x向左,y向前)的速度分量为 (+w*y, -w*x)
@@ -383,7 +557,7 @@ void Class_Steering_Wheel_Chassis::Speed_Resolution()
                 float Wheel_Speed = sqrtf(Wheel_Vx * Wheel_Vx + Wheel_Vy * Wheel_Vy);
 
                 // 舵向目标角α：0朝前、向左为正，故atan2参数顺序为(x分量, y分量)
-                float Now_Angle = Motor_Steer[i].Get_Now_Zero_Offset_Radian();
+                float Now_Angle = Steer_Get_Angle(i);
                 float Target_Angle;
                 if (Wheel_Speed < 0.001f)
                 {
@@ -407,18 +581,18 @@ void Class_Steering_Wheel_Chassis::Speed_Resolution()
                     Wheel_Speed = -Wheel_Speed;
                 }
 
-                Motor_Steer[i].Set_Target_Radian(Now_Angle + delta_Angle);
-                Motor_Steer[i].Set_Transform_Radian(Now_Angle);
+                Steer_Set_Target(i, Now_Angle + delta_Angle);
+                Steer_Set_Transform(i, Now_Angle);
 
                 // 线速度→轮子自转角速度(rad/s)，再乘该轮机械滚动方向符号
-                float Wheel_Omega = Wheel_Speed / WHEEL_RADIUS_M * Wheel_Roll_Sign[i];
+                float Wheel_Omega = Wheel_Speed / Wheel_Radius[i] * Wheel_Roll_Sign[i];
                 Motor_Wheel[i].Set_Target_Omega_Radian(Wheel_Omega);
             }
 
             for (uint8_t i = 0; i < STEERING_WHEEL_NUM; i++)
             {
                 Motor_Wheel[i].TIM_PID_PeriodElapsedCallback();
-                Motor_Steer[i].TIM_PID_PeriodElapsedCallback();
+                Steer_TIM_PID(i);
             }
             break;
         }
@@ -481,12 +655,13 @@ void Class_Steering_Wheel_Chassis::Chassis_Speed_Estimate()
      * 力控PID追着它正反输出，形成29Hz自激颤振。先前20Hz低通在12.75Hz引入约56°滞后，
      * 反而把极限环拉低到12.75Hz；改窄带陷波只在29Hz挖增益，带外相位基本无损。
      * 频响：直流增益1；12.75Hz约-0.1dB/7.7°；29Hz约-61dB。
+     * 注：上述29Hz是旧车传动谐振，新底盘须重新扫频标定后再启用
      */
-
+#if CHASSIS_WHEEL_NOTCH
     // 分子系数b：输入(原始轮速)加权，零点对落在29Hz
-    const float WL_b0 = 0.95735f, WL_b1 = -1.78896f, WL_b2 = 0.95735f;
+    static const float WL_b0 = 0.95735f, WL_b1 = -1.78896f, WL_b2 = 0.95735f;
     // 分母系数a：输出(滤波结果)加权；a1为负，差分方程中已取负
-    const float WL_a1 = -1.78896f, WL_a2 = 0.91470f;
+    static const float WL_a1 = -1.78896f, WL_a2 = 0.91470f;
 
     // 滤波器状态（static保留）；三轮各一套
     // wl_u1/wl_u2 = x[n-1]/x[n-2]，wl_y1/wl_y2 = y[n-1]/y[n-2]
@@ -494,12 +669,14 @@ void Class_Steering_Wheel_Chassis::Chassis_Speed_Estimate()
     static float wl_u2[3] = {0.0f, 0.0f, 0.0f};
     static float wl_y1[3] = {0.0f, 0.0f, 0.0f};
     static float wl_y2[3] = {0.0f, 0.0f, 0.0f};
+#endif
 
     for (int i = 0; i < STEERING_WHEEL_NUM; i++)
     {
         // 原始轮速x[n]（含29Hz抖动）
         float wheel_omega_raw = Motor_Wheel[i].Get_Now_Omega_Radian();
 
+#if CHASSIS_WHEEL_NOTCH
         // 差分方程(直接I型)：y[n]=b0x[n]+b1x[n-1]+b2x[n-2]-a1y[n-1]-a2y[n-2]
         float wheel_omega_f = WL_b0 * wheel_omega_raw
                             + WL_b1 * wl_u1[i] + WL_b2 * wl_u2[i]
@@ -510,16 +687,24 @@ void Class_Steering_Wheel_Chassis::Chassis_Speed_Estimate()
         wl_u1[i] = wheel_omega_raw;   // x[n]→x[n-1]
         wl_y2[i] = wl_y1[i];          // y[n-1]→y[n-2]
         wl_y1[i] = wheel_omega_f;     // y[n]→y[n-1]
+#else
+        // 新底盘未扫频标定：直接用原始轮速，不做陷波
+        float wheel_omega_f = wheel_omega_raw;
+#endif
 
         // 该轮当前舵向角（相对机械零点）
-        float alpha = Motor_Steer[i].Get_Now_Zero_Offset_Radian();
+        float alpha = Steer_Get_Angle(i);
         // 滤波后轮端线速度 = 滤波后轮速 × 滚动方向符号 × 轮半径（m/s）
-        float v_i = wheel_omega_f * Wheel_Roll_Sign[i] * WHEEL_RADIUS_M;
+        float v_i = wheel_omega_f * Wheel_Roll_Sign[i] * Wheel_Radius[i];
 
         // 正运动学方程 v_i = Vx*sinα + Vy*cosα + ω*(y*sinα − x*cosα) 的系数
+        // ω列量纲归一化：ω项系数是长度量级(≈0.3m)，与λ=0.39同量级会被过度压制
+        // (实测架空旋转时轮速已等效6.1rad/s，阻尼解只给出2.5)，统一除以特征长度后
+        // 三个分量的阻尼比例一致；求解后 ω = x[2] / SPEED_EST_OMEGA_LEN
         A[i][0] = sinf(alpha);                                    // Vx 项系数 sinα_i
         A[i][1] = cosf(alpha);                                    // Vy 项系数 cosα_i
-        A[i][2] = Wheel_Pos_Y[i] * sinf(alpha) - Wheel_Pos_X[i] * cosf(alpha); // ω 项系数
+        A[i][2] = (Wheel_Pos_Y[i] * sinf(alpha) - Wheel_Pos_X[i] * cosf(alpha))
+                / SPEED_EST_OMEGA_LEN;                            // ω 项系数(归一化)
 
         b[i] = v_i;                                               // 方程右端观测轮速
     }
@@ -555,7 +740,7 @@ void Class_Steering_Wheel_Chassis::Chassis_Speed_Estimate()
     Solve3x3(AtA, Atb, x);
     tmp_Velocity_Vx = x[0];
     tmp_Velocity_Vy = x[1];
-    tmp_Omega       = x[2];
+    tmp_Omega       = x[2] / SPEED_EST_OMEGA_LEN;   // 反归一化：求解量 = ω × 特征长度
 
     // IMU横装90°：物理X↔底盘Y(前)，物理Y↔底盘X(左)，加速度计方向与底盘系一致
     Ins_Accel_X_b = IMU->Get_Accel_Y_b();   // 底盘+X(左) ← IMU物理Y
@@ -593,11 +778,29 @@ void Class_Steering_Wheel_Chassis::Chassis_Speed_Estimate()
  */
 void Class_Steering_Wheel_Chassis::Stree_Angle_Resolution()
 {
+    // 底盘失能：全部开环零输出，不进入舵向闭环，也不推进Y形自锁
+    // 注意DM控制帧是调用即发送，这里若仍跑闭环，会先发一帧真实扭矩再被0覆盖，
+    // 电机会收到500Hz的扭矩脉冲（表现为持续嗡鸣）
+    if (Chassis_Control_Type == Chassis_Control_Type_DISABLE)
+    {
+        for (uint8_t i = 0; i < STEERING_WHEEL_NUM; i++)
+        {
+            Motor_Wheel[i].Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_OPENLOOP);
+            Motor_Wheel[i].PID_Omega.Set_Integral_Error(0.0f);
+            Motor_Wheel[i].Set_Out(0.0f);
+
+            Steer_Set_Method(i, DJI_Motor_Control_Method_OPENLOOP);
+            Steer_Clear_Integral(i);
+            Steer_Set_Out(i, 0.0f);
+        }
+        return;
+    }
+
     // 磁编安全检查：任一舵向磁编离线，全部电机立即停转
     uint8_t Encoder_Offline_Flag = 0;
     for (uint8_t i = 0; i < STEERING_WHEEL_NUM; i++)
     {
-        if (Motor_Steer[i].Get_MA600_Status() == MA600_Status_DISABLE)
+        if (Steer_Get_MA600(i) == MA600_Status_DISABLE)
         {
             Encoder_Offline_Flag = 1;
         }
@@ -611,20 +814,21 @@ void Class_Steering_Wheel_Chassis::Stree_Angle_Resolution()
             Motor_Wheel[i].PID_Omega.Set_Integral_Error(0.0f);
             Motor_Wheel[i].Set_Out(0.0f);
 
-            Motor_Steer[i].Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_OPENLOOP);
-            Motor_Steer[i].PID_Omega.Set_Integral_Error(0.0f);
-            Motor_Steer[i].PID_Angle.Set_Integral_Error(0.0f);
-            Motor_Steer[i].Set_Out(0.0f);
+            Steer_Set_Method(i, DJI_Motor_Control_Method_OPENLOOP);
+            Steer_Clear_Integral(i);
+            Steer_Set_Out(i, 0.0f);
         }
+        Motor_Steer_DM.Set_Torque_Feedforward(0.0f);   // 失能时撤除静摩擦前馈
         return;
     }
 
+    // 松杆冻结舵向角锁存(松杆上升沿锁存一次, 冻结期间保持恒定目标)
+    static float Freeze_Angle[STEERING_WHEEL_NUM] = {0.0f, 0.0f, 0.0f};
+
+#if CHASSIS_LOCK_BRAKE_FSM
     // 静止自锁状态机推进(松杆判定/停稳判定/500ms计时收编于 Class_FSM_Chassis_Lock_Brake, 本函数只做执行动作)
     Lock_Brake.Update(Target_Velocity_X, Target_Velocity_Y, Target_Omega,
                       Now_Velocity_X, Now_Velocity_Y, Now_Omega);
-
-    // 松杆冻结舵向角锁存(松杆上升沿锁存一次, 冻结期间保持恒定目标)
-    static float Freeze_Angle[STEERING_WHEEL_NUM] = {0.0f, 0.0f, 0.0f};
 
     const float Lock_Angle[STEERING_WHEEL_NUM] = {LOCK_ANGLE_0, LOCK_ANGLE_1, LOCK_ANGLE_2};
 
@@ -637,10 +841,10 @@ void Class_Steering_Wheel_Chassis::Stree_Angle_Resolution()
     {
         for (int i = 0; i < STEERING_WHEEL_NUM; i++)
         {
-            Motor_Steer[i].Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_AGV_MODE);
+            Steer_Set_Method(i, DJI_Motor_Control_Method_AGV_MODE);
 
             // 舵向就近转到自锁角（优劣弧处理）
-            float Now_Angle = Motor_Steer[i].Get_Now_Zero_Offset_Radian();
+            float Now_Angle = Steer_Get_Angle(i);
             float delta_Angle = Normalize_Angle_Radian_PI_to_PI(Lock_Angle[i] - Now_Angle);
             if (delta_Angle > PI / 2.0f)
             {
@@ -651,13 +855,18 @@ void Class_Steering_Wheel_Chassis::Stree_Angle_Resolution()
                 delta_Angle += PI;
             }
 
-            Motor_Steer[i].Set_Target_Radian(Now_Angle + delta_Angle);
-            Motor_Steer[i].Set_Transform_Radian(Now_Angle);
-            Motor_Steer[i].TIM_PID_PeriodElapsedCallback();
+            Steer_Set_Target(i, Now_Angle + delta_Angle);
+            Steer_Set_Transform(i, Now_Angle);
+            Steer_TIM_PID(i);
             Target_Wheel_Omega[i] = 0.0f;
         }
         return;
     }
+#else
+    // 自锁关闭：不做松杆冻结，始终按逆解算给出目标
+    uint8_t Stick_Released = 0;
+    uint8_t Stick_Release_Edge = 0;
+#endif
 
     // 斜坡后的底盘整体速度（SI单位）
     // X向叠加破锚摆振注入（取上周期值）：注入须同时加到逆解算/X速度环/steer_scale三处，
@@ -672,7 +881,7 @@ void Class_Steering_Wheel_Chassis::Stree_Angle_Resolution()
 
     for (int i = 0; i < STEERING_WHEEL_NUM; i++)
     {
-        Motor_Steer[i].Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_AGV_MODE);
+        Steer_Set_Method(i, DJI_Motor_Control_Method_AGV_MODE);
 
         // 三舵轮逆运动学
         float Wheel_Vx = Vx_Body + W_Body * Wheel_Pos_Y[i];
@@ -680,8 +889,13 @@ void Class_Steering_Wheel_Chassis::Stree_Angle_Resolution()
 
         float Wheel_Speed = sqrtf(Wheel_Vx * Wheel_Vx + Wheel_Vy * Wheel_Vy);
 
-        float Now_Angle = Motor_Steer[i].Get_Now_Zero_Offset_Radian();
+        float Now_Angle = Steer_Get_Angle(i);
         float Target_Angle;
+        // 轮速指令方向：低速时沿用上次有效方向，而不是当前实测角。
+        // 原因：小转速指令时单轮线速正好在0.15m/s死区边缘，若在"保持实测角"和
+        // "atan2重新解算"之间来回切换，再叠加180°翻转，行进轮目标轮速会每秒翻转
+        // 1~2次，表现为"一会儿正常一会儿猛转"（实测15s内翻转22次）
+        static float Last_Dir[STEERING_WHEEL_NUM] = {0.0f, 0.0f, 0.0f};
         if (Stick_Released)
         {
             // 松杆冻结：锁存松杆瞬间的舵向角并保持恒定目标，沿当前轮面刹车/滑行。
@@ -695,44 +909,69 @@ void Class_Steering_Wheel_Chassis::Stree_Angle_Resolution()
         }
         else if (Wheel_Speed < 0.15f)
         {
-            // 跟随死区：轮速指令模<0.15m/s时方向无意义，保持当前轮向，避免atan2乱向
-            Target_Angle = Now_Angle;
+            // 跟随死区：轮速指令模<0.15m/s时方向无意义，沿用上次有效方向
+            Target_Angle = Last_Dir[i];
         }
         else
         {
-            Target_Angle = atan2f(Wheel_Vx, Wheel_Vy);
+            float dir = atan2f(Wheel_Vx, Wheel_Vy);
+            // 与上次方向连续化：选择最近的等价角，避免±180°跳变
+            Target_Angle = Last_Dir[i] + Normalize_Angle_Radian_PI_to_PI(dir - Last_Dir[i]);
+            Last_Dir[i] = Target_Angle;
         }
 
-        // 优劣弧优化
-        float delta_Angle = Normalize_Angle_Radian_PI_to_PI(Target_Angle - Now_Angle);
-        if (delta_Angle > PI / 2.0f)
+        // 优劣弧优化（带滞回）：仅在另一侧确实更近时才翻转，避免目标在±90°边界
+        // 反复翻转导致 Wheel_Speed 正负跳变
+        static uint8_t Flip_State[STEERING_WHEEL_NUM] = {0, 0, 0};
+        float d_orig = Normalize_Angle_Radian_PI_to_PI(Target_Angle - Now_Angle);
+        float d_flip = Normalize_Angle_Radian_PI_to_PI(Target_Angle + PI - Now_Angle);
+        if (!Flip_State[i] && fabsf(d_flip) < fabsf(d_orig) - STEER_FLIP_HYST)
         {
-            delta_Angle -= PI;
-            Wheel_Speed = -Wheel_Speed;
+            Flip_State[i] = 1;
         }
-        else if (delta_Angle < -PI / 2.0f)
+        else if (Flip_State[i] && fabsf(d_orig) < fabsf(d_flip) - STEER_FLIP_HYST)
         {
-            delta_Angle += PI;
+            Flip_State[i] = 0;
+        }
+        float delta_Angle = Flip_State[i] ? d_flip : d_orig;
+        if (Flip_State[i])
+        {
             Wheel_Speed = -Wheel_Speed;
         }
 
-        Motor_Steer[i].Set_Target_Radian(Now_Angle + delta_Angle);
-        Motor_Steer[i].Set_Transform_Radian(Now_Angle);
-        Motor_Steer[i].TIM_PID_PeriodElapsedCallback();
+        Steer_Set_Target(i, Now_Angle + delta_Angle);
+        Steer_Set_Transform(i, Now_Angle);
+        // 前舵静摩擦前馈（带滞回）：小角度误差时PID输出顶不过静摩擦，会留下可见静差；
+        // 误差>STEER_FF_ON 时沿误差方向叠加固定扭矩，<STEER_FF_OFF 或反向时撤除
+        if (i == 0)
+        {
+            static float ff_dir = 0.0f;
+            float abs_d = fabsf(delta_Angle);
+            if (ff_dir == 0.0f && abs_d > STEER_FF_ON)
+            {
+                ff_dir = (delta_Angle > 0.0f) ? 1.0f : -1.0f;
+            }
+            else if (ff_dir != 0.0f && (abs_d < STEER_FF_OFF || delta_Angle * ff_dir < 0.0f))
+            {
+                ff_dir = 0.0f;
+            }
+            Motor_Steer_DM.Set_Torque_Feedforward(ff_dir * STEER_FF_TORQUE);
+        }
+        Steer_TIM_PID(i);
 
         // 舵向PID输出变化率限制（防抖动）
-        float steer_out_now = Motor_Steer[i].Get_Out();
+        float steer_out_now = Steer_Get_Out(i);
         float steer_out_delta = steer_out_now - steer_out_last[i];
         if (fabsf(steer_out_delta) > STEER_OUT_SLEW)
         {
             steer_out_now = steer_out_last[i] + copysignf(STEER_OUT_SLEW, steer_out_delta);
-            Motor_Steer[i].Set_Out(steer_out_now);
-            Motor_Steer[i].ReOutput();
+            Steer_Set_Out(i, steer_out_now);
+            Steer_ReOutput(i);
         }
         steer_out_last[i] = steer_out_now;
 
         // 线速度→轮子自转角速度(rad/s)，乘机械滚动方向符号
-        Target_Wheel_Omega[i] = Wheel_Speed / WHEEL_RADIUS_M * Wheel_Roll_Sign[i];
+        Target_Wheel_Omega[i] = Wheel_Speed / Wheel_Radius[i] * Wheel_Roll_Sign[i];
     }
 }
 
@@ -1170,12 +1409,13 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
         {
 #if CHASSIS_VX_LOOP_LADRC
             LADRC_Velocity_X.Reset();   // 清TD/观测器历史, 防止再使能瞬间输出跳变
-#if CHASSIS_B0_CALIB
-            B0_Calib_State = 0.0f;    // 失能时复位标定状态机, 防止再使能时继续施力
-            B0_Calib_Trigger = 0.0f;
-#endif
 #else
             PID_Velocity_X.Set_Integral_Error(0.0f);
+#endif
+#if CHASSIS_B0_CALIB
+            // 失能时复位标定状态机, 防止再使能时继续施力(与速度环用PID还是LADRC无关)
+            B0_Calib_State = 0.0f;
+            B0_Calib_Trigger = 0.0f;
 #endif
             PID_Velocity_Y.Set_Integral_Error(0.0f);
             PID_Omega.Set_Integral_Error(0.0f);
@@ -1185,7 +1425,7 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
         {
             TC_Slip_F[i] = 0.0f;    //清打滑滤波状态, 防再使能瞬间残留旧值误削力
             Motor_Wheel[i].Disable();
-            Motor_Steer[i].Disable();
+            Steer_Disable(i);
         }
 
 #if CHASSIS_IMU_STALL_GUARD
@@ -1212,7 +1452,7 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
             for (int i = 0; i < STEERING_WHEEL_NUM; i++)
             {
                 // 带滚动方向符号的轮滚动速度(m/s), 与dbg_v_roll同口径
-                sg_v_roll[i] = Motor_Wheel[i].Get_Now_Omega_Radian() * WHEEL_RADIUS_M * Wheel_Roll_Sign[i];
+                sg_v_roll[i] = Motor_Wheel[i].Get_Now_Omega_Radian() * Wheel_Radius[i] * Wheel_Roll_Sign[i];
             }
             Stall_Guard.Update(sg_a_fwd, sg_a_lat,
                                sqrtf(Slope_Velocity_X.Get_Out() * Slope_Velocity_X.Get_Out()
@@ -1242,10 +1482,22 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
         }
 #endif
 #if CHASSIS_VX_LOOP_LADRC
-        // 一阶LADRC速度环（验证期）: 接口习惯与Class_PID一致, 直接替换
-        LADRC_Velocity_X.Set_Target(Slope_Velocity_X.Get_Out() + vpx_inject);
-        LADRC_Velocity_X.Set_Now(Now_Velocity_X);
-        LADRC_Velocity_X.TIM_Adjust_PeriodElapsedCallback();
+        // 静止冻结：Vx指令与实测都接近0时复位LADRC（清z1/z2并输出0）。
+        // 旋转/横移/单轮打滑时正解车速失真，ESO会把失真积分成虚假扰动，
+        // 实测静止时z2≈-2m/s^2、凭空输出60~80N，触发摩擦圆饱和与"有的轮飞转有的不转"
+        const bool vx_idle = (fabsf(Slope_Velocity_X.Get_Out() + vpx_inject) < 0.05f)
+                          && (fabsf(Now_Velocity_X) < 0.08f);
+        if (vx_idle)
+        {
+            LADRC_Velocity_X.Reset();
+        }
+        else
+        {
+            // 一阶LADRC速度环（验证期）: 接口习惯与Class_PID一致, 直接替换
+            LADRC_Velocity_X.Set_Target(Slope_Velocity_X.Get_Out() + vpx_inject);
+            LADRC_Velocity_X.Set_Now(Now_Velocity_X);
+            LADRC_Velocity_X.TIM_Adjust_PeriodElapsedCallback();
+        }
 #else
         PID_Velocity_X.Set_Target(Slope_Velocity_X.Get_Out() + vpx_inject);
         PID_Velocity_X.Set_Now(Now_Velocity_X);
@@ -1263,7 +1515,7 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
         float force_x, force_y, torque_omega;
 
 #if CHASSIS_VX_LOOP_LADRC
-        force_x = LADRC_Velocity_X.Get_Out();
+        force_x = vx_idle ? 0.0f : LADRC_Velocity_X.Get_Out();
 #else
         force_x = PID_Velocity_X.Get_Out();
 #endif
@@ -1319,7 +1571,7 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
                 float wv_x = steer_vx + steer_w * Wheel_Pos_Y[si];
                 float wv_y = steer_vy - steer_w * Wheel_Pos_X[si];
                 float target_dir = atan2f(wv_x, wv_y);
-                float now_dir = Motor_Steer[si].Get_Now_Zero_Offset_Radian();
+                float now_dir = Steer_Get_Angle(si);
                 float err = fabsf(Normalize_Angle_Radian_PI_to_PI(target_dir - now_dir));
                 if (err > PI / 2.0f)
                 {
@@ -1382,7 +1634,7 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
 
         for (int i = 0; i < STEERING_WHEEL_NUM; i++)
         {
-            float alpha = Motor_Steer[i].Get_Now_Zero_Offset_Radian();
+            float alpha = Steer_Get_Angle(i);
             M[0][i] = sinf(alpha);                                    // sinα_i
             M[1][i] = cosf(alpha);                                    // cosα_i
             M[2][i] = Wheel_Pos_Y[i] * sinf(alpha) - Wheel_Pos_X[i] * cosf(alpha); // y_i·sinα_i - x_i·cosα_i
@@ -1407,7 +1659,12 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
         // 缺额交有裕度轮重新最小二乘承担
         // 坡道法向载荷修正：上坡载荷后移，前轮减载、后轮各加载半额，总法向=mg·cosθ
         // IMU符号：上坡ROLL<0，故climb=−roll_rad使抬头为正；下坡自动反向
+#if CHASSIS_SLOPE_LOAD_SHIFT
         float climb_rad = -(IMU->Get_Rad_Roll() - IMU_ROLL_OFFSET_DEG * 0.0174532925f);
+#else
+        // 新底盘IMU未标定：按水平路面处理，cos=1、无载荷转移
+        float climb_rad = 0.0f;
+#endif
         float cos_climb = cosf(climb_rad);
         float load_shift = CHASSIS_TOTAL_MASS * GRAVITY_ACCELERATE * sinf(climb_rad)
                          * (CHASSIS_COM_HEIGHT_M / TRI_HEIGHT_M);
@@ -1426,17 +1683,17 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
             dbg_f_lim[i] = f_lim[i];
             // δ_sat标定观测：v_plane=正运动学行投影，v_roll=轮滚动速度；
             // slip=v_roll-v_plane，直行≈0，90°转弯随δ增大而发散
-            float alpha_i = Motor_Steer[i].Get_Now_Zero_Offset_Radian();
+            float alpha_i = Steer_Get_Angle(i);
             float sin_a = sinf(alpha_i), cos_a = cosf(alpha_i);
             dbg_v_plane[i] = Now_Velocity_X * sin_a + Now_Velocity_Y * cos_a
                            + Now_Omega * (Wheel_Pos_Y[i] * sin_a - Wheel_Pos_X[i] * cos_a);
-            dbg_v_roll[i]  = Motor_Wheel[i].Get_Now_Omega_Radian() * WHEEL_RADIUS_M * Wheel_Roll_Sign[i];
+            dbg_v_roll[i]  = Motor_Wheel[i].Get_Now_Omega_Radian() * Wheel_Radius[i] * Wheel_Roll_Sign[i];
             dbg_steer_err[i] = steer_err_w[i];
 #if CHASSIS_FRICTION_CIRCLE_LAT
             // 摩擦圆侧向预算：切向额度=μN·sqrt(1−min(1,δ/δ_sat)²)，
             // δ≥δ_sat时切向归零，避免转位擦地损耗；仅轮速>下限时启用
             // 稳态行驶δ≈0额度自动恢复满值，无需额外状态机。
-            float wheel_speed_ms = fabsf(Motor_Wheel[i].Get_Now_Omega_Radian()) * WHEEL_RADIUS_M;
+            float wheel_speed_ms = fabsf(Motor_Wheel[i].Get_Now_Omega_Radian()) * Wheel_Radius[i];
             if (wheel_speed_ms > CHASSIS_LAT_BUDGET_V_MIN)
             {
                 float s_lat = steer_err_w[i] / CHASSIS_SLIP_ANGLE_SAT;
@@ -1454,6 +1711,7 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
             // 超阈值按比例收缩该轮摩擦圆；δ大属转弯侧偏不介入。
             // 阈值随|v_plane|缩放，避免加速/旋转时车体估计滞后被误判为打滑；
             // 平移指令模<0.15时TC整体退出，防止转位时砍力自锁
+#if CHASSIS_TC
             if (steer_err_w[i] < CHASSIS_TC_DELTA_MAX
                 && sqrtf(steer_vx * steer_vx + steer_vy * steer_vy) > CHASSIS_TC_CMD_V_MIN)
             {
@@ -1470,6 +1728,7 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
                 float tc_scale = 1.0f - CHASSIS_TC_GAIN * (tc_slip_abs - tc_thresh);
                 f_lim[i] *= (tc_scale > 0.0f) ? tc_scale : 0.0f;
             }
+#endif
 #if CHASSIS_IMU_STALL_GUARD
             // 守卫收缩：空转轮摩擦圆×保留比例，缺额由重分配转给有裕度轮
             f_lim[i] *= Stall_Guard.Get_Shrink(i);
@@ -1536,11 +1795,22 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
         for (int i = 0; i < STEERING_WHEEL_NUM; i++)
         {
             // 切向力→转子扭矩，乘机械滚动方向符号
-            Target_Wheel_Torque[i] = f[i] * WHEEL_RADIUS_M * Wheel_Roll_Sign[i];
+            float wheel_now = Motor_Wheel[i].Get_Now_Omega_Radian();
+            float drive_tq = f[i] * Wheel_Radius[i] * Wheel_Roll_Sign[i];
+            // 防超速：实测轮速已超过目标(同向且超出裕度)时，取消驱动力矩，只保留回拉。
+            // 力控架构没有任何轮级限速，单轮打滑/架空时会被同向力一直推着飞转
+            // (实测目标-4rad/s冲到-52)，并污染正解车速估计形成正反馈；仅靠小阻尼
+            // 抵不过分配来的4N·m驱动力矩，故此处直接切断驱动。
+            if (fabsf(wheel_now) > fabsf(Target_Wheel_Omega[i]) + WHEEL_OVERSPEED_MARGIN
+                && wheel_now * Target_Wheel_Omega[i] > 0.0f)
+            {
+                drive_tq = 0.0f;
+            }
+            Target_Wheel_Torque[i] = drive_tq;
+            // 速度误差回拉：未超速时是正常阻尼，超速时提供制动
+            Target_Wheel_Torque[i] += Wheel_Speed_Limit_Factor
+                                    * (Target_Wheel_Omega[i] - wheel_now);
 #if !CHASSIS_DISABLE_FEEDFORWARD
-            // 防超速阻尼
-            Target_Wheel_Torque[i] += Wheel_Speed_Limit_Factor * (Target_Wheel_Omega[i] - Motor_Wheel[i].Get_Now_Omega_Radian());
-
             // 滚阻前馈：仅在主动驱动时补偿速度环稳态下垂；停止/滑行时不补偿，避免助力拖长滑行
             if (Target_Wheel_Omega[i] > Wheel_Resistance_Omega_Threshold)
             {
@@ -1632,7 +1902,7 @@ void Class_Steering_Wheel_Chassis::TIM_Calculate_PeriodElapsedCallback(Enum_Spri
     for (int i = 0; i < STEERING_WHEEL_NUM; i++)
     {
         wiggle_fout_sum += fabsf(Power_Management.Motor_Data[i].output * M3508_CMD_CURRENT_TO_TORQUE
-                                 * Motor_Wheel[i].Get_Gearbox_Rate() / WHEEL_RADIUS_M * Wheel_Roll_Sign[i]);
+                                 * Motor_Wheel[i].Get_Gearbox_Rate() / Wheel_Radius[i] * Wheel_Roll_Sign[i]);
         wiggle_fcmd_sum += fabsf(dbg_f_cmd[i]);
         wiggle_flim_sum += dbg_f_lim[i];
     }
@@ -1653,7 +1923,7 @@ void Class_Steering_Wheel_Chassis::TIM_Calculate_PeriodElapsedCallback(Enum_Spri
     float vofa_pw = 0.0f;                                                    //行进轮理论功率和(限制前)
     for (int i = 0; i < STEERING_WHEEL_NUM; i++)
     {
-        vofa_ch[7 + i]  = Motor_Steer[i].Get_Now_Zero_Offset_Radian();       //舵向角±π
+        vofa_ch[7 + i]  = Steer_Get_Angle(i);       //舵向角±π
         vofa_ch[10 + i] = Motor_Wheel[i].Get_Now_Omega_Radian();             //轮轴rad/s
         vofa_ch[13 + i] = dbg_f_cmd[i];                                      //力分配需求N(功率限制前)
         if (Power_Management.Motor_Data[i].theoretical_power > 0.0f)
@@ -1662,7 +1932,7 @@ void Class_Steering_Wheel_Chassis::TIM_Calculate_PeriodElapsedCallback(Enum_Spri
         }
         // 限制后实际下发轮端力N：电流cmd→扭矩→×减速比/轮半径→×滚动方向符号
         vofa_ch[18 + i] = Power_Management.Motor_Data[i].output * M3508_CMD_CURRENT_TO_TORQUE
-                          * Motor_Wheel[i].Get_Gearbox_Rate() / WHEEL_RADIUS_M * Wheel_Roll_Sign[i];
+                          * Motor_Wheel[i].Get_Gearbox_Rate() / Wheel_Radius[i] * Wheel_Roll_Sign[i];
         // 转子扭矩反馈N·m，与ch18-20指令并排看执行效果（打滑/堵转时明显背离）
         vofa_ch[22 + i] = Motor_Wheel[i].Get_Now_Torque() * M3508_CMD_CURRENT_TO_TORQUE;
     }
@@ -1677,6 +1947,13 @@ void Class_Steering_Wheel_Chassis::TIM_Calculate_PeriodElapsedCallback(Enum_Spri
     }
     vofa_ch[16] = vofa_pw;                                                   //行进轮理论功率和W
     vofa_ch[17] = (vofa_pw > Max_Power_test) ? Max_Power_test / vofa_pw : 1.0f; //收缩系数,复现Power_Task
+#if CHASSIS_VX_LOOP_LADRC
+    // LADRC验证通道: 输出力(限幅后)→力分配需求ch13-15可核对; z1跟踪ch2看观测器相位;
+    // z2×整车质量即等效扰动力N, 坡道/滚阻/堵转时应有明显非零偏移
+    vofa_ch[33] = LADRC_Velocity_X.Get_Out();                                //控制器输出力N
+    vofa_ch[34] = LADRC_Velocity_X.Get_Z1();                                 //ESO输出估计m/s
+    vofa_ch[35] = LADRC_Velocity_X.Get_Z2();                                 //总扰动估计m/s^2
+#endif
     // 超电实测整车功率W，用于核对理论功率模型与限幅效果
     vofa_ch[21] = Supercap.Get_Chassis_Actual_Power();                       //超电实测实际功率W
     static const uint8_t vofa_tail[4] = {0x00, 0x00, 0x80, 0x7F};            //JustFloat帧尾
@@ -1699,6 +1976,30 @@ void Class_Steering_Wheel_Chassis::TIM_Calculate_PeriodElapsedCallback(Enum_Spri
             vofa_fail_cnt = 0;
         }
     }
+    #endif
+
+    #if CHASSIS_DBG_EXPORT
+    // 扩展调试快照（供 OpenOCD/SWD 导出，通道表见文件头 dbg_ext 定义处）
+    dbg_ext[0] = PID_Velocity_Y.Get_Out();                  //Y速度环输出力N
+    dbg_ext[1] = PID_Omega.Get_Out();                       //横摆力矩
+    dbg_ext[2] = Target_Velocity_X;                         //原始目标Vx(斜坡前)
+    dbg_ext[3] = Target_Velocity_Y;                         //原始目标Vy(斜坡前)
+    dbg_ext[4] = Target_Omega;                              //原始目标Wz(斜坡前)
+    for (int i = 0; i < STEERING_WHEEL_NUM; i++)
+    {
+        dbg_ext[5 + i] = Steer_Get_Target_Angle(i);         //舵向目标角rad(电机实际目标)
+        dbg_ext[8 + i] = Target_Wheel_Omega[i];             //目标轮速rad/s
+    }
+    dbg_ext[11] = Get_Now_Power();                          //当前功率W
+    dbg_ext[12] = Motor_Steer_DM.Get_Target_Torque();       //前舵扭矩指令N·m
+    dbg_ext[13] = Motor_Steer_DM.Get_Now_Torque();          //前舵扭矩反馈N·m
+    dbg_ext[14] = Motor_Steer_DM.Get_Now_MOS_Temperature(); //前舵MOS温度℃
+    dbg_ext[15] = Motor_Steer_DM.Get_Now_Rotor_Temperature();//前舵绕组温度℃
+    dbg_ext[16] = Steer_Get_Out(1);                         //左后舵向C620输出
+    dbg_ext[17] = Steer_Get_Out(2);                         //右后舵向C620输出
+    dbg_ext[18] = Motor_Steer_DM.Get_Now_Angle();           //前舵DM编码器原始角度(本体方向)
+    dbg_ext[19] = -Motor_Steer_DM.Get_Now_Omega();          //前舵DM裸测速(α方向)
+    dbg_ext[20] = Motor_Steer_DM.Get_MA600_Omega();         //前舵MA600磁编测速(α方向)
     #endif
 
     Supercap.Set_Supercap_Control_Status(Supercap_Control_Status_ENABLE);
@@ -1737,13 +2038,25 @@ void Class_Steering_Wheel_Chassis::TIM_Calculate_PeriodElapsedCallback(Enum_Spri
             Motor_Wheel[i].PID_Omega.Set_Integral_Error(0.0f);
             Motor_Wheel[i].Set_Out(0.0f);
 
-            Motor_Steer[i].Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_OPENLOOP);
-            Motor_Steer[i].PID_Omega.Set_Integral_Error(0.0f);
-            Motor_Steer[i].PID_Angle.Set_Integral_Error(0.0f);
-            Motor_Steer[i].Set_Out(0.0f);
+            Steer_Set_Method(i, DJI_Motor_Control_Method_OPENLOOP);
+            Steer_Clear_Integral(i);
+            Steer_Set_Out(i, 0.0f);
         }
     }
 #endif
+
+#if CHASSIS_WHEEL_CMD_MUTE
+    // 只调舵向阶段：三路行进轮指令恒为0。
+    // 不能整帧停发 0x200/0x1FF，因为 1/2 组舵向 C620(0x201/0x208) 也在同一组帧里，
+    // 停发会让它们保持上一帧指令；所以这里只把行进轮占用的字节写0
+    for (uint8_t i = 0; i < STEERING_WHEEL_NUM; i++)
+    {
+        Motor_Wheel[i].Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_OPENLOOP);
+        Motor_Wheel[i].PID_Omega.Set_Integral_Error(0.0f);
+        Motor_Wheel[i].Set_Out(0.0f);
+    }
+#endif
+
     PERF_STOP(Chassis_Control_Timing);
 }
 

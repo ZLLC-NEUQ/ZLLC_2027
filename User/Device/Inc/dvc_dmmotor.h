@@ -176,6 +176,8 @@ public:
     void Set_Target_Angle(float __Target_Angle);
     void Set_Target_Omega(float __Target_Omega);
     void Set_Target_Torque(float __Target_Torque);
+    // 静摩擦前馈扭矩(N·m)：叠加到速度环输出上，用于顶过静摩擦消除小角度静差
+    inline void Set_Torque_Feedforward(float __Torque_Feedforward) { Torque_Feedforward = __Torque_Feedforward; }
 
     // Rx_Data 指向一帧已分发给本对象的 8 字节反馈
     void CAN_RxCpltCallback(uint8_t *Rx_Data);
@@ -215,6 +217,10 @@ protected:
     float Target_Angle = 0.0f;
     float Target_Omega = 0.0f;
     float Target_Torque = 0.0f;
+    // 静摩擦前馈扭矩(N·m)，见 Set_Torque_Feedforward
+    float Torque_Feedforward = 0.0f;
+    // 反馈角速度一阶低通状态(≈30Hz)：测速噪声经速度环Kp放大成扭矩高频毛刺
+    float Omega_Filtered = 0.0f;
 
     //内部函数
     virtual void Pack_Control_Frame(float angle, float omega, float torque, float kp, float kd);

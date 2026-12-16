@@ -154,6 +154,11 @@ void Class_LADRC::TIM_Adjust_PeriodElapsedCallback()
     {
         // z1' = z2 - beta1*e + b0*u, z2' = -beta2*e, z2即总扰动估计
         Z2 += T * (-Beta_2 * E);
+        // z2限幅: 打滑/旋转等工况下估计会累积出不存在的恒定扰动，限幅后不再产生虚假恒力
+        if (Z2_Max > 0.0f)
+        {
+            Math_Constrain(&Z2, -Z2_Max, Z2_Max);
+        }
         Z1 += T * (Z2 - Beta_1 * E + B0 * Pre_Out);
     }
     else
