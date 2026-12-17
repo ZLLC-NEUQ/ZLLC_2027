@@ -84,9 +84,12 @@ static float vofa_t = 0.0f;
  *       [29][30]IMU解算Roll/Pitch(度)
  *       [31]里程计正解算的偏航角速度(rad/s，与vofa_ch[6]的陀螺反馈对比用)
  *       [32]整车静止标志(1=三轮线速<0.03m/s持续100ms，陀螺零偏学习/偏航环冻结的门控)；
+ *       [33]陀螺积分航向角(rad) [34]叠加航向保持后的wz目标(rad/s) [35]航向保持态(0/1)；
+ *       [36]固件内部陀螺yaw零偏(rad/s)：仅供离线分析扣除，航向积分对零偏极敏感，
+ *           采样窗口内常常没有静止段，用固件自己按"整车真静止"学到的值最可靠；
  *       （[18]~[20]用于对比磁编角度/DM编码器角度、定位抖动来源；[21][22]用于Y环LADRC观测；
  *         [23]~[30]用于IMU轴向标定与杠杆臂标定；[31]用于偏航反馈源对比，均不参与控制） */
-#define DBG_EXT_NUM 33
+#define DBG_EXT_NUM 37
 float dbg_ext[DBG_EXT_NUM];
 #endif
 
@@ -321,6 +324,7 @@ void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity
     Wiggle_Breakaway.Init();
     Lock_Brake.Init();
     Stall_Guard.Init();
+    Yaw_Hold.Init();
 
     // 电机PID批量初始化
     for (int i = 0; i < STEERING_WHEEL_NUM; i++)
@@ -843,6 +847,132 @@ void Class_Steering_Wheel_Chassis::Chassis_Speed_Estimate()
     Now_Omega      = Chassis_Speed_Kalman.FilteredValue[4];
 #endif
 
+    // 航向角积分：只用扣过零偏的偏航角速度，连续累加不卷绕。
+    // 零偏已在上面按"整车真静止"学习，实测静止4.3s只漂0.007°，够航向保持用
+    Chassis_Yaw_Angle += Now_Omega * 0.002f;
+
+    // 航向保持外环：必须在 Now_Omega / Chassis_Yaw_Angle 更新之后、舵向解算之前算，
+    // 保证舵向逆解与wz环拿到的是同一个 wz 目标
+    Omega_Target_Effective = Yaw_Hold.Update(Chassis_Yaw_Angle,
+                                             Slope_Omega.Get_Out(),
+                                             Target_Omega,
+                                             sqrtf(Target_Velocity_X * Target_Velocity_X
+                                                 + Target_Velocity_Y * Target_Velocity_Y),
+                                             (Chassis_Control_Type != Chassis_Control_Type_DISABLE) ? 1 : 0);
+}
+
+/**
+ * @brief 直行航向保持状态机初始化: 两状态, 初始为非保持态
+ *
+ */
+void Class_FSM_Chassis_Yaw_Hold::Init()
+{
+    Class_FSM::Init(2, Yaw_Hold_Status_IDLE);
+
+    Yaw_Ref = 0.0f;
+    Omega_Out = 0.0f;
+    Now_Yaw = 0.0f;
+    Ramp_Omega = 0.0f;
+    Target_Omega_Cmd = 0.0f;
+    Cmd_Velocity = 0.0f;
+    Enable = 0;
+}
+
+/**
+ * @brief 每2ms控制周期调用: 缓存输入、推进状态机, 返回本周期生效的wz目标
+ *
+ * @param __Now_Yaw 陀螺积分航向角(rad)
+ * @param __Ramp_Omega 斜坡后的wz目标(rad/s), 保持态作为输出底值
+ * @param __Target_Omega_Command 原始转向指令(rad/s), 判"用户想不想转"
+ * @param __Cmd_Velocity 平移指令模(m/s), 判"在不在走"
+ * @param __Enable 底盘使能(1=允许保持)
+ * @return float 本周期生效的wz目标(rad/s, 已含死区与变化率限幅)
+ */
+float Class_FSM_Chassis_Yaw_Hold::Update(float __Now_Yaw, float __Ramp_Omega, float __Target_Omega_Command,
+                                         float __Cmd_Velocity, uint8_t __Enable)
+{
+    // 缓存本周期输入, 状态转移逻辑在Reload_TIM_Status_PeriodElapsedCallback里使用
+    Now_Yaw = __Now_Yaw;
+    Ramp_Omega = __Ramp_Omega;
+    Target_Omega_Cmd = __Target_Omega_Command;
+    Cmd_Velocity = __Cmd_Velocity;
+    Enable = __Enable;
+
+    // 非保持态(静止/松杆/正在主动转向/失能)：基准持续跟随当前航向。
+    // 不能"进入直行那一刻才锁存"——起步瞬间可能已经甩掉几度，锁存等于把歪掉的角度当成
+    // 目标，外环就永远纠不回来；跟随到起步前一刻才能把这段甩尾拉回来
+    if (Now_Status_Serial == Yaw_Hold_Status_IDLE)
+    {
+        Yaw_Ref = Now_Yaw;
+    }
+
+    // 推进状态机(父类计时 + 本类状态转移)
+    Reload_TIM_Status_PeriodElapsedCallback();
+
+    // 保持态：航向偏左(θ>θ_ref)时 dθ<0 → wz目标为负 → 顺时针转回，符号与车体系一致
+    float wz_target = Ramp_Omega;
+    if (Now_Status_Serial == Yaw_Hold_Status_HOLD)
+    {
+        float d_theta = Yaw_Ref - Now_Yaw;
+        // 死区用"削减"而不是归零：保留死区外的连续量，避免在阈值边界抖振
+        if (d_theta > YAW_HOLD_DB)
+        {
+            d_theta -= YAW_HOLD_DB;
+        }
+        else if (d_theta < -YAW_HOLD_DB)
+        {
+            d_theta += YAW_HOLD_DB;
+        }
+        else
+        {
+            d_theta = 0.0f;
+        }
+        wz_target += YAW_HOLD_KP * d_theta;
+        Math_Constrain(&wz_target, -YAW_HOLD_WZ_MAX, YAW_HOLD_WZ_MAX);
+    }
+
+    // 变化率限幅：退出保持的瞬间目标可能从±限幅突变到0，直接跳变会把车扭一下
+    Math_Constrain(&wz_target, Omega_Out - YAW_HOLD_WZ_SLEW, Omega_Out + YAW_HOLD_WZ_SLEW);
+    Omega_Out = wz_target;
+
+    return (Omega_Out);
+}
+
+/**
+ * @brief 直行航向保持状态机周期回调(2ms一次): 父类计时 + 状态转移
+ * IDLE→(使能 + 无转向指令 + 在平移)→HOLD; 任一条件失效回IDLE
+ *
+ */
+void Class_FSM_Chassis_Yaw_Hold::Reload_TIM_Status_PeriodElapsedCallback()
+{
+    // 父类计时: Status[当前状态].Time 每2ms自增一次
+    Class_FSM::Reload_TIM_Status_PeriodElapsedCallback();
+
+    // 保持条件：想走直线(不想转 + 在走 + 底盘使能)
+    bool want_hold = (Enable != 0)
+                  && (fabsf(Target_Omega_Cmd) < YAW_HOLD_CMD_W)
+                  && (Cmd_Velocity > YAW_HOLD_CMD_V);
+
+    switch (Now_Status_Serial)
+    {
+        case Yaw_Hold_Status_IDLE:
+        {
+            if (want_hold)
+            {
+                Set_Status(Yaw_Hold_Status_HOLD);
+            }
+        }
+        break;
+
+        case Yaw_Hold_Status_HOLD:
+        {
+            if (!want_hold)
+            {
+                Set_Status(Yaw_Hold_Status_IDLE);
+            }
+        }
+        break;
+    }
 }
 
 /**
@@ -950,7 +1080,8 @@ void Class_Steering_Wheel_Chassis::Stree_Angle_Resolution()
 #endif
     float Vx_Body = Slope_Velocity_X.Get_Out() + Wiggle_VX;   // m/s，向左为正
     float Vy_Body = Slope_Velocity_Y.Get_Out();   // m/s，向前为正
-    float W_Body  = Slope_Omega.Get_Out();        // rad/s，俯视逆时针为正
+    // 用叠加了航向外环的有效值：舵向逆解与wz环必须看到同一个目标，否则轮子转向与力矩打架
+    float W_Body  = Omega_Target_Effective;       // rad/s，俯视逆时针为正
 
     for (int i = 0; i < STEERING_WHEEL_NUM; i++)
     {
@@ -1601,7 +1732,7 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
         }
         else
         {
-            LADRC_Omega.Set_Target(Slope_Omega.Get_Out());
+            LADRC_Omega.Set_Target(Omega_Target_Effective);
             LADRC_Omega.Set_Now(Now_Omega);
             LADRC_Omega.TIM_Adjust_PeriodElapsedCallback();
         }
@@ -1614,7 +1745,7 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
         PID_Velocity_Y.Set_Now(Now_Velocity_Y);
         PID_Velocity_Y.TIM_Adjust_PeriodElapsedCallback();
 
-        PID_Omega.Set_Target(Slope_Omega.Get_Out());
+        PID_Omega.Set_Target(Omega_Target_Effective);
         PID_Omega.Set_Now(Now_Omega);
         PID_Omega.TIM_Adjust_PeriodElapsedCallback();
 #endif
@@ -1660,7 +1791,7 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
         // 将输出力与力矩按比例衰减，抑制转向瞬间的抖动
         float steer_vx = Slope_Velocity_X.Get_Out();
         float steer_vy = Slope_Velocity_Y.Get_Out();
-        float steer_w  = Slope_Omega.Get_Out();
+        float steer_w  = Omega_Target_Effective;
 #if CHASSIS_WIGGLE_BREAKAWAY
         // 摆振注入：仅影响δ→steer_scale衰减路径；舵向目标与X速度环各自已叠加，
         // 必须加在斜坡之后，否则波形被斜坡滤平
@@ -2152,6 +2283,10 @@ void Class_Steering_Wheel_Chassis::TIM_Calculate_PeriodElapsedCallback(Enum_Spri
     dbg_ext[30] = IMU->Get_Angle_Pitch();                   //解算Pitch 度
     dbg_ext[31] = Now_Omega_Odometry;                       //里程计偏航角速度rad/s(对比陀螺反馈)
     dbg_ext[32] = (float)Chassis_Still;                     //整车静止标志(直行时应为0=偏航环未被冻结)
+    dbg_ext[33] = Chassis_Yaw_Angle;                        //陀螺积分航向角rad(航向保持基准)
+    dbg_ext[34] = Omega_Target_Effective;                   //叠加航向保持后的wz目标rad/s
+    dbg_ext[35] = (float)Yaw_Hold.Get_Is_Holding();         //航向保持态(1=直行锁航向中)
+    dbg_ext[36] = Gyro_Yaw_Bias;                            //固件内部陀螺yaw零偏rad/s(离线分析用)
     #endif
 
     Supercap.Set_Supercap_Control_Status(Supercap_Control_Status_ENABLE);

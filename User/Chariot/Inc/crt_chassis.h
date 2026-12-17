@@ -114,6 +114,20 @@
 // 会在几秒内把真实偏航学成零偏，偏航环再也看不到航向漂移
 #define CHASSIS_STILL_WHEEL_V   0.03f
 
+// ===== 直行航向保持状态机参数(实现见文件下方 Class_FSM_Chassis_Yaw_Hold) =====
+// wz环只能把角速度压回0，压不回"已经歪掉的航向"：实测直行仍有0.03rad/s的持续偏航，
+// 该状态机在"有平移指令且无转向指令"时冻结航向基准，用角度误差生成wz目标，
+// 靠wz环的力矩把车头扳回——角度误差是持续的，指令会一直加码直到车真的转回来。
+#define YAW_HOLD_KP        7.0f    // 航向误差→wz目标比例(1/s)：0.1rad偏差给0.7rad/s
+                                   // 3.0/5.0实测每米偏 -0.84/+0.55、-0.40/+4.16°，提到7.0继续压残差；
+                                   // 目标幅值实测最大0.115rad/s(限幅0.8)，余量充足，加大不碰限幅
+#define YAW_HOLD_WZ_MAX    0.8f    // 外环输出的wz目标限幅(rad/s)
+#define YAW_HOLD_CMD_W     0.05f   // 原始转向指令低于此值视为"不想转"
+#define YAW_HOLD_CMD_V     0.20f   // 平移指令模低于此值视为"没在走"，退出保持
+#define YAW_HOLD_WZ_SLEW   0.03f   // wz目标每2ms最大变化(rad/s)：退出瞬间不跳变
+#define YAW_HOLD_DB        0.008f  // 航向误差死区(rad≈0.46°)：原1.1°实测把0.5~0.9°的漂移全挡住，
+                                   // 外环几乎不介入(wz目标恒为-0.000/-0.017)；陀螺积分静止4.3s只漂
+                                   // 0.007°、噪声0.004rad/s，压到0.46°无噪声抖振风险
 // 转位期间出力门控：舵向还没转正就满力会把车顶歪。实测从Y形自锁(后轮±62°)大杆量起步时，
 // 原SMIN=0.6仍给60%的力，1s内把航向甩偏12°(只走0.85m)，此后wz环压得回角速度也拉不回航向。
 // 舵向由独立电机驱动、不受该系数影响，压到0.10只是"先转正再出力"，代价约0.3s起步延迟。
@@ -535,6 +549,73 @@ protected:
     // 内部函数
 };
 
+// ===== 直行航向保持状态机参数 =====
+// 取值依据见本文件上方 YAW_HOLD_* 宏定义处
+
+/**
+ * @brief 直行航向保持状态机的两个状态编号
+ *
+ */
+enum Enum_Yaw_Hold_Status : uint8_t
+{
+    Yaw_Hold_Status_IDLE = 0,   //非保持态: 基准跟随当前航向, wz目标直通斜坡输出
+    Yaw_Hold_Status_HOLD,       //保持态: 基准冻结, wz目标=Kp×(基准−当前)，靠角度误差扳回车头
+};
+
+/**
+ * @brief 直行航向保持状态机
+ * 角速度环只能把ω压回0，压不回已经歪掉的航向；本状态机在"有平移指令且无转向指令"时
+ * 冻结航向基准，把航向角误差转成wz目标交给偏航环。
+ * 关键点：非保持态的基准是**持续跟随**当前航向，而不是进入直行那一刻锁存——起步瞬间
+ * 可能已经甩掉几度，锁存等于把歪掉的角度当成目标，外环就再也纠不回来。
+ * 用法：Chassis_Speed_Estimate 末尾在航向角积分之后调用 Update()，
+ *       返回值写入 Omega_Target_Effective，供舵向逆解与wz环共用。
+ *
+ */
+class Class_FSM_Chassis_Yaw_Hold : public Class_FSM
+{
+public:
+    void Init();
+
+    // 每2ms调用: 缓存输入、推进状态机, 返回本周期生效的wz目标(rad/s, 含变化率限幅)
+    float Update(float __Now_Yaw, float __Ramp_Omega, float __Target_Omega_Command,
+                 float __Cmd_Velocity, uint8_t __Enable);
+
+    inline uint8_t Get_Is_Holding()
+    {
+        return (Now_Status_Serial == Yaw_Hold_Status_HOLD) ? 1 : 0;
+    }
+
+    inline float Get_Yaw_Ref()
+    {
+        return (Yaw_Ref);
+    }
+
+    // 状态机周期回调(2ms一次): 父类计时 + 本类状态转移逻辑
+    void Reload_TIM_Status_PeriodElapsedCallback();
+
+protected:
+    // 初始化相关常量
+
+    // 常量
+
+    // 内部变量
+
+    // 本周期输入缓存(Update入参, 状态转移逻辑使用)
+    float Now_Yaw = 0.0f;           //当前积分航向(rad)
+    float Ramp_Omega = 0.0f;        //斜坡后的wz目标(rad/s), 保持态作为输出底值
+    float Target_Omega_Cmd = 0.0f;  //原始转向指令(rad/s), 判"用户想不想转"
+    float Cmd_Velocity = 0.0f;      //平移指令模(m/s), 判"在不在走"
+    uint8_t Enable = 0;             //底盘使能(1=允许保持)
+
+    // 保持基准航向(rad): 非保持态持续跟随当前航向, 保持态冻结
+    float Yaw_Ref = 0.0f;
+    // 上一周期输出(rad/s), 用于变化率限幅
+    float Omega_Out = 0.0f;
+
+    // 内部函数
+};
+
 /**
  * @brief Specialized, 舵轮底盘类
  *
@@ -798,6 +879,13 @@ protected:
     uint8_t Chassis_Still = 0;
     // 静止判定保持计数(2ms tick)
     uint16_t Chassis_Still_Cnt = 0;
+    // ===== 直行航向保持外环（参数见本文件 YAW_HOLD_* 宏）=====
+    // 陀螺积分航向角(rad，连续不卷绕)，只用于航向保持
+    float Chassis_Yaw_Angle = 0.0f;
+    // 本周期实际生效的wz目标(斜坡输出+航向保持)，舵向逆解与wz环共用，保证两者一致
+    float Omega_Target_Effective = 0.0f;
+    // 直行航向保持状态机(基准跟随/冻结 + 死区 + 变化率限幅)
+    Class_FSM_Chassis_Yaw_Hold Yaw_Hold;
     // 陀螺yaw零偏在线估计：仅车体真静止(Chassis_Still)时缓慢跟随，抵消温漂
     float Gyro_Yaw_Bias = 0.0f;
     // 直驱下的目标角速度
