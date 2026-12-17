@@ -249,6 +249,15 @@ void Class_Supercap::Get_Referee_MaxPower()
  */
 void Class_Supercap::Output()
 {
+    // 固定功率模式：Chassis_Device_LimitPower 与下发超电的 Limit_Power 均取外部设定值。
+    // 不读取裁判能量缓冲，超电在线与否都输出同一固定上限，作为离线回退值。
+    if (Supercap_Usage_Stratage == Supercap_Usage_Stratage_Fixed)
+    {
+        Chassis_Device_LimitPower = Referee_MaxPower;
+        Limit_Power = Referee_MaxPower;
+        return;
+    }
+
     float energyBuffer = 0.0f, normalized = 0.0f, bufferPower = 0.0f;
     
     Get_Referee_MaxPower();

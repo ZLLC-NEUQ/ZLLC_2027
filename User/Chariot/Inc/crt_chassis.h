@@ -142,14 +142,29 @@
 #define STEER_FLIP_HYST    0.20f
 // 前舵静摩擦前馈(N·m)：角度误差>ON时沿误差方向叠加固定扭矩，顶过静摩擦消静差；
 // 误差<OFF或方向反转时撤除（滞回防抖）
-#define STEER_FF_TORQUE    0.8f
-#define STEER_FF_ON        0.03f
-#define STEER_FF_OFF       0.015f
+// 幅值标定：实测自锁残差0.108rad(6.2°)时 P项0.54+积分限幅0.6+前馈0.8=1.94N·m，
+// 恰好推不动地面搓胎阻力(扭矩纹波仅0.03N·m却不移动)。保守档：前馈1.5N·m、
+// 积分限幅1.5N·m，叠加上限约3.5N·m；并加"仅在舵轴静止时施加前馈"的门控防过冲。
+#define STEER_FF_TORQUE    1.5f
+#define STEER_FF_ON        0.05f
+#define STEER_FF_OFF       0.01f
+// 堵转保护：落地静止时舵轴要克服搓胎阻力(实测>1.9N·m)，推力不够时轴不动但电流一直满。
+// 判据 |误差|>0.06rad 且 |测速|<0.30rad/s(速度反馈噪声σ≈0.3，门限取0.15会被噪声反复复位)，
+// 漏积分累计满 STEER_STALL_CYCLES(500×2ms=1s)后扭矩乘 0.25 只保留保持量，
+// 避免DM长时间堵转发热；轴一动按2倍速率退计时，误差收敛或轴转动即解除。
+#define STEER_STALL_ERR          0.06f
+#define STEER_STALL_OMEGA        0.30f
+#define STEER_STALL_CYCLES       500u
+#define STEER_STALL_TORQUE_RATIO 0.25f
 // 0组DM舵向扭矩变化率限制(N·m/2ms)：与行进轮TORQUE_SLEW同思路，舵向取更小值抑制回差极限环
 #define STEER_DM_TORQUE_SLEW  0.5f
-// 0组DM舵向静摩擦补偿扭矩(N·m)：实测舵轴静摩擦约1N·m，纯P+I在0.1rad残差时只有0.24N·m推不动。
-// 角度误差超过阈值时叠加该固定扭矩(方向随误差)，突破静摩擦后由PID接管
-#define STEER_DM_COULOMB_TORQUE  1.2f
+// 0组DM舵向目标速度斜率限制(rad/s per 2ms)：0.10 => 50rad/s²，0→6rad/s约120ms。
+// 用于削弱大误差/180°翻转时的满扭矩冲击与过冲
+#define STEER_DM_OMEGA_SLEW   0.10f
+// 注：原 STEER_DM_COULOMB_TORQUE(1.2N·m，误差>0.02rad硬开关)已删除。
+// 它与 STEER_FF_TORQUE 是同一种补偿，两套叠加会互相打架；且开关点0.02恰好压在
+// 实测残差0.018上，MA600的1LSB量化跳变使其以39Hz反复通断，是舵轴高速抖振的
+// 直接来源(实测313次/8s)。现在只保留前馈一套，阈值已做滞回。
 #define WHEEL_RADIUS_M     0.06f    // 驱动轮半径(m)
 
 // 摩擦圆侧向预算参数（CHASSIS_FRICTION_CIRCLE_LAT=1启用）：
@@ -181,7 +196,8 @@
 #define STALL_GUARD_VEL_LEAK    (3.0f)  // 漏积分泄漏系数(1/s)，v+=(a−λv)dt，使漂移有界
 
 // 驱动轮功率限制（W）：仅行进轮计入总功率，舵向轮不参与
-#define CHASSIS_DRIVE_POWER_LIMIT 200.0f // 行进轮功率上限(W)，与Max_Power_test同步
+// 当前阶段固定 50W 调试，同时作为超电离线时的回退值；确认功率模型后再上调
+#define CHASSIS_DRIVE_POWER_LIMIT 50.0f // 行进轮功率上限(W)，与Max_Power_test同步
 
 // b0标定参数：开环恒定力(N)、采样窗速度上下限(m/s)、最长施力时间(s)
 #define B0_CALIB_FORCE    30.0f
@@ -648,6 +664,10 @@ protected:
     float Omega_LPF = 0.0f;
     // 扭矩斜率限制的上一周期值
     float Torque_Prev = 0.0f;
+    // 堵转计时(2ms周期计数)，超时后衰减扭矩，见 STEER_STALL_CYCLES
+    uint32_t Stall_Time = 0;
+    // 目标速度斜率限制的上一周期值(rad/s)
+    float Omega_Target_Prev = 0.0f;
     struct
     {
         float Single_Radian;

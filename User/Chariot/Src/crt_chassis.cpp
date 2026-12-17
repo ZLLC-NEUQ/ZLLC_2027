@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file crt_chassis.cpp
  * @author cjw
  * @brief 底盘
@@ -226,6 +226,21 @@ void Class_Chassis_Steer_DM2325::TIM_PID_PeriodElapsedCallback()
             // DM本体正方向与外磁编α正方向相反：速度反馈取反后再进PID，输出扭矩再取反回DM方向，
             // 否则速度环是正反馈（实测磁编微分与Get_Now_Omega相关系数-0.54），表现为舵轴持续抖动/跑飞
             float target_omega = PID_Angle.Get_Out();
+            // 目标速度斜率限制：大误差(尤其180°翻转)时角度环会直接打满6rad/s，速度环随即
+            // 满扭矩冲出去、冲过头再拉回，形成一次大幅来回(实测Kp=20时p90误差0.97rad)。
+            // 限制爬升斜率后响应变"软"，穿过中位误差的时间代价很小，但能削掉过冲尖峰。
+            {
+                float d_omega = target_omega - Omega_Target_Prev;
+                if (d_omega > STEER_DM_OMEGA_SLEW)
+                {
+                    target_omega = Omega_Target_Prev + STEER_DM_OMEGA_SLEW;
+                }
+                else if (d_omega < -STEER_DM_OMEGA_SLEW)
+                {
+                    target_omega = Omega_Target_Prev - STEER_DM_OMEGA_SLEW;
+                }
+                Omega_Target_Prev = target_omega;
+            }
             Set_Target_Omega(target_omega);
             PID_Omega.Set_Target(target_omega);
             // 反馈先转到α方向、换算到输出轴系(×25/17.75)并做一阶低通(α=0.20, fc≈20Hz@2ms)
@@ -233,13 +248,45 @@ void Class_Chassis_Steer_DM2325::TIM_PID_PeriodElapsedCallback()
             PID_Omega.Set_Now(Omega_LPF);
             PID_Omega.TIM_Adjust_PeriodElapsedCallback();
 
-            // 静摩擦补偿：存在角度误差时叠加固定扭矩(方向随误差)，否则残差0.1rad时
-            // PID只有0.24N·m，顶不过舵轴约1N·m的静摩擦，会永久停在差5°的位置
+            // 静摩擦前馈：由 Stree_Angle_Resolution 按角度误差(带滞回)算出方向，
+            // 经 Set_Torque_Feedforward 写入 α 方向的固定扭矩，这里叠加到最终扭矩上。
+            // 说明：原 STEER_DM_COULOMB_TORQUE(误差>0.02rad 硬开关 1.2N·m)已删除——
+            // 它与这条前馈是同一件事，两套叠加互相打架；且 0.02 的开关点正好压在
+            // 实测稳态残差 0.018rad 上，MA600 的 1LSB(0.01rad) 量化跳变让开关以
+            // 39Hz 反复通断，是舵轴高速抖振的直接来源(实测 313 次/8s)。
             float tq_alpha = PID_Omega.Get_Out();
-            float ang_err = Normalize_Angle_Radian_PI_to_PI(Target_Angle - Zero_Offset_Radian);
-            if (fabsf(ang_err) > 0.02f)
+            // 前馈仅在舵轴基本静止时施加：轴一旦转起来，速度环已能维持，
+            // 继续叠加固定扭矩会在突破静摩擦后冲过头，形成低频过冲/振荡
+            if (fabsf(Omega_LPF) < 0.3f)
             {
-                tq_alpha += copysignf(STEER_DM_COULOMB_TORQUE, ang_err);
+                tq_alpha += Torque_Feedforward;
+            }
+            // 堵转保护：误差大但轴几乎不动，说明推力顶不过落地静止时的搓胎阻力
+            // (实测恒定1.9N·m推不动0.16rad残差)。持续满推只会让DM发热，因此满推
+            // 超过1秒后把扭矩衰减到保持值；一旦轴动起来或误差收敛即复位重试。
+            float abs_err = fabsf(Normalize_Angle_Radian_PI_to_PI(Target_Angle - Zero_Offset_Radian));
+            if (abs_err < STEER_STALL_ERR)
+            {
+                // 误差已收敛，彻底复位
+                Stall_Time = 0;
+            }
+            else if (fabsf(Omega_LPF) < STEER_STALL_OMEGA)
+            {
+                // 轴不动且误差大：计堵转
+                if (Stall_Time < 60000)
+                {
+                    Stall_Time++;
+                }
+            }
+            else if (Stall_Time > 2)
+            {
+                // 轴在动：扣分而不是清零。测速噪声会让|Omega_LPF|断续越限(实测约10%周期)，
+                // 用硬清零则计时器永远到不了阈值(0.9^500≈1e-23)，保护形同虚设
+                Stall_Time -= 2;
+            }
+            if (Stall_Time > STEER_STALL_CYCLES)
+            {
+                tq_alpha *= STEER_STALL_TORQUE_RATIO;
             }
             Set_Target_Torque(-tq_alpha);
         }
@@ -308,7 +355,9 @@ void Class_Chassis_Steer_DM2325::MA600_Data_Process(Struct_CAN_Rx_Buffer *CAN_Rx
 void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity_Y_Max, float __Omega_Max, float __Steer_Power_Ratio)
 {
     // Power_Limit.Init(400,3500);
-    Supercap.Init(&hfdcan1, 100.f); // 超电与底盘同在CAN1总线
+    Supercap.Init(&hfdcan1, CHASSIS_DRIVE_POWER_LIMIT); // 超电与底盘同在CAN1总线
+    Supercap.Set_Supercap_Usage_Stratage(Supercap_Usage_Stratage_Fixed); // 固定功率模式，上限见 CHASSIS_DRIVE_POWER_LIMIT
+    Supercap.Set_Referee_MaxPower(CHASSIS_DRIVE_POWER_LIMIT);
 
     Velocity_X_Max = __Velocity_X_Max;
     Velocity_Y_Max = __Velocity_Y_Max;
@@ -344,12 +393,18 @@ void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity
     Motor_Steer_DM.Set_MIT_K_D(0.0f);
 
     // 0组舵向整定：速度反馈已换算到输出轴系(×25/17.75=1.408)，故Kp按输出轴口径重标。
-    // Kp扫描实测U形: 0.50(1.29/0.44)、0.64(1.13/0.37)、0.80(1.72/1.19)，0.64为谷底最优。
+    // 注：旧Kp扫描(0.50/0.64/0.80，结论0.64最优)是在1.2N·m继电器39Hz抖振工况下做的，
+    // 数据被抖振污染，结论作废。继电器删除后重标：速度环Kp 0.64→1.00、死区0.15→0.05rad/s。
+    // 死区0.15曾把自锁回正的小误差项(P输出<0.15rad/s)整体吃掉，扭矩归零、只能靠积分爬；
+    // 实测自锁残差0.14rad(8°)时扭矩仅1.7N·m，顶不过地面搓胎阻力，6秒只挪5°。
     //   角度环 Kp=10、限幅6rad/s；速度环 Kp=0.64、Ki=0.08(限0.6N·m)、死区0.15、限幅5N·m
-    Motor_Steer_DM.PID_Angle.Init(10.0f, 0.2f, 0.0f, 0.0f, 6.0f, 6.0f,
+    Motor_Steer_DM.PID_Angle.Init(20.0f, 0.2f, 0.0f, 0.0f, 6.0f, 6.0f,
                                   0.0f, 0.0f, 0.0f, 0.002f);
 
-    Motor_Steer_DM.PID_Omega.Init(0.64f, 0.08f, 0.0f, 0.0f, 0.6f, 5.0f,
+    // 速度环增益受反馈噪声限制：DM内置测速噪声约1.3rad/s，Kp=1.00时被放大成±3.5N·m、
+    // 6Hz的大幅振荡(实测95次/16s)，故Kp退回0.64、死区回到0.15。旧扫描结论方向没错，
+    // 只是当时被继电器抖振污染了数值。
+    Motor_Steer_DM.PID_Omega.Init(0.64f, 0.50f, 0.0f, 0.0f, 1.5f, 5.0f,
                                   0.0f, 0.0f, 0.0f, 0.002f, 0.15f);
 
     // 1/2 组舵向保持 C620 + MA600
@@ -1042,6 +1097,9 @@ void Class_Steering_Wheel_Chassis::Stree_Angle_Resolution()
     // Y形自锁执行态: 舵向就近转自锁角, 轮速指令清零, 本周期逆解算到此为止
     if (Lock_Brake.Get_Now_Status_Serial() == Lock_Brake_Status_LOCKED)
     {
+        // 自锁分支在下面for之前就return，不会走到前馈计算那一段；
+        // 必须在这里清零，否则上一周期算出的前馈扭矩会一直挂着推舵轴
+        Motor_Steer_DM.Set_Torque_Feedforward(0.0f);
         for (int i = 0; i < STEERING_WHEEL_NUM; i++)
         {
             Steer_Set_Method(i, DJI_Motor_Control_Method_AGV_MODE);
@@ -2107,7 +2165,7 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
  */
 uint32_t _cntm = 0;
 float aaa = 0;
-float Max_Power_test = CHASSIS_DRIVE_POWER_LIMIT; // 功率上限W（不依赖裁判系统）；125W陡坡定挡，详见docs/chassis-uphill-deadlock.md §4.6
+float Max_Power_test = CHASSIS_DRIVE_POWER_LIMIT; // 固定功率上限W（不依赖裁判系统），当前 50W 调试
 float Chassis_Buffer = 0.0;
 float a, b, c;
 void Class_Steering_Wheel_Chassis::TIM_Calculate_PeriodElapsedCallback(Enum_Sprint_Status __Sprint_Status)
@@ -2136,8 +2194,19 @@ void Class_Steering_Wheel_Chassis::TIM_Calculate_PeriodElapsedCallback(Enum_Spri
 
     /***************************超级电容*********************************/
 #ifdef POWER_LIMIT_JH
-    // 功率上限取Max_Power_test，仅行进轮计入功率，舵向轮不参与限制
-    Power_Management.Max_Power = Max_Power_test;
+    // 先刷新超电：固定功率模式下它输出恒定上限，作为底盘功率限制的唯一来源
+    Supercap.Set_Supercap_Control_Status(Supercap_Control_Status_ENABLE);
+    Supercap.Set_Referee_MaxPower(Max_Power_test);
+    Supercap.TIM_Supercap_PeriodElapsedCallback();          //向超电发送信息
+
+    // 超电异常(上限非正)时回退到固定值，保证底盘仍能受控
+    float Chassis_Power_Limit = Supercap.Get_Chassis_Device_LimitPower();
+    if (Chassis_Power_Limit <= 0.0f)
+    {
+        Chassis_Power_Limit = Max_Power_test;
+    }
+    // 仅行进轮计入功率，舵向轮不参与限制
+    Power_Management.Max_Power = Chassis_Power_Limit;
 
     #ifdef AGV
     for (int i = 0; i < STEERING_WHEEL_NUM; i++)         // 数据传递（仅行进轮）
@@ -2207,7 +2276,7 @@ void Class_Steering_Wheel_Chassis::TIM_Calculate_PeriodElapsedCallback(Enum_Spri
         vofa_ch[30 + i] = Stall_Guard.Get_Shrink(i);                         //逐轮守卫收缩因子
     }
     vofa_ch[16] = vofa_pw;                                                   //行进轮理论功率和W
-    vofa_ch[17] = (vofa_pw > Max_Power_test) ? Max_Power_test / vofa_pw : 1.0f; //收缩系数,复现Power_Task
+    vofa_ch[17] = (vofa_pw > Power_Management.Max_Power) ? Power_Management.Max_Power / vofa_pw : 1.0f; //收缩系数,复现Power_Task
 #if CHASSIS_LOOP_LADRC
     // LADRC验证通道: 输出力(限幅后)→力分配需求ch13-15可核对; z1跟踪ch2看观测器相位;
     // z2×整车质量即等效扰动力N, 坡道/滚阻/堵转时应有明显非零偏移
@@ -2288,12 +2357,6 @@ void Class_Steering_Wheel_Chassis::TIM_Calculate_PeriodElapsedCallback(Enum_Spri
     dbg_ext[35] = (float)Yaw_Hold.Get_Is_Holding();         //航向保持态(1=直行锁航向中)
     dbg_ext[36] = Gyro_Yaw_Bias;                            //固件内部陀螺yaw零偏rad/s(离线分析用)
     #endif
-
-    Supercap.Set_Supercap_Control_Status(Supercap_Control_Status_ENABLE);
-    Supercap.Set_Limit_Power(Max_Power_test);
-    Supercap.Set_Referee_MaxPower(Max_Power_test);
-    Supercap.Set_Referee_BufferPower(0.0f); //无裁判系统依赖，缓冲能量固定0
-    Supercap.TIM_Supercap_PeriodElapsedCallback();          //向超电发送信息
 
     #if CHASSIS_POWER_TRACE
     // 触发后顺序填满即停（jt_pow_full=1，下一轮前先清零）
