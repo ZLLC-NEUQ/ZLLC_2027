@@ -35,7 +35,9 @@
 // 速度反馈旁路卡尔曼：1=仅用轮速里程计(不依赖IMU)，0=卡尔曼融合(需IMU已标定)
 #define CHASSIS_BYPASS_KALMAN 1
 // 重力前馈：IMU姿态角前馈抵消坡度/侧倾重力分量；启用前须用OZONE确认dbg_imu_*符号
-#define CHASSIS_GRAVITY_FF 0
+// 2026-12-17 实测方向：车头抬→ROLL<0→ff_y>0(向前)；左侧抬→PITCH>0→ff_x<0(向右)。
+// 两者都指向"坡上侧"，即抵消重力沿坡面分量，方向正确；零偏已按平地实测更新
+#define CHASSIS_GRAVITY_FF 1
 // 坡道法向载荷修正：用IMU俯仰角把静载按坡度重新分配(前轮减载/后轮加载)，需IMU零偏已标定
 #define CHASSIS_SLOPE_LOAD_SHIFT 0
 // 功率测试插桩：触发式记录jt_pow_buf，经J-Link/OZONE导出后离线分析
@@ -96,7 +98,6 @@
 #include "alg_ladrc.h"
 
 /* Exported macros ---------------------------------------------------------*/
-#define wheel_diameter 0.12f   // 驱动轮直径(m)，半径0.06m
 
 // ==================== 三舵轮几何参数（等腰三角：底边532mm、高449mm）====================
 #define STEERING_WHEEL_NUM 3        // 舵轮数量：三个
@@ -231,9 +232,8 @@
 #define COM_CALIB_M1    11.703f
 #define COM_CALIB_M2    11.691f
 // 反算：X=POS_REAR_LAT*(M1-M2)/M(正=偏左)，Y=(POS_FRONT_FWD*M0+POS_REAR_FWD*(M1+M2))/M(正=偏前)
+// 注意：重心只用于逐轮静载分配(N)，解算原点由下方 ROT_CENTER_* 决定，二者已解耦
 #define COM_MASS_SUM    (COM_CALIB_M0 + COM_CALIB_M1 + COM_CALIB_M2)
-#define COM_OFFSET_X    (COM_MASS_SUM > 0.0f ? (POS_REAR_LAT * (COM_CALIB_M1 - COM_CALIB_M2) / COM_MASS_SUM) : 0.0f)
-#define COM_OFFSET_Y    (COM_MASS_SUM > 0.0f ? ((POS_FRONT_FWD * COM_CALIB_M0 + POS_REAR_FWD * (COM_CALIB_M1 + COM_CALIB_M2)) / COM_MASS_SUM) : 0.0f)
 
 // ==================== 解算旋转中心（云台基准）====================
 // 逆解/正解/力分配的力矩都以这里定义的原点为准：取前舵轮舵轴线正后方 214mm（云台处）、
@@ -246,8 +246,10 @@
 // 牵引约束：轮面切向力限幅 = Wheel_Traction_MU[i] × 该轮静载
 #define CHASSIS_TOTAL_MASS  36.062f   // 整车质量(kg)，未标定时均载回退用
 // IMU姿态零偏(度)：平地静止时读 INS.Roll/Pitch 填入，重力前馈会扣除
-#define IMU_ROLL_OFFSET_DEG   ( 0.22030504f)   // 前后俯仰零偏(上坡通道)，平地静止时 INS.Roll 读数
-#define IMU_PITCH_OFFSET_DEG  ( -0.918562353f)   // 左右侧倾零偏，平地静止时 INS.Pitch 读数
+// 2026-12-17 平地静止复标(IMU换位置后旧值已失效)：Roll -1.27°、Pitch -3.19°；
+// 同时实测抬车头 ΔRoll=-14.2°(负)、抬左侧 ΔPitch=+24.8°(正)，与 ff 公式方向一致
+#define IMU_ROLL_OFFSET_DEG   ( -1.27f)   // 前后俯仰零偏(上坡通道)，车头抬起时 ROLL 减小
+#define IMU_PITCH_OFFSET_DEG  ( -3.19f)   // 左右侧倾零偏，注意实测"左倾为正"(原注释右倾为正有误)
 // 质心高度(m)：垫秤标定，用于坡道法向载荷转移修正
 #define CHASSIS_COM_HEIGHT_M  0.139f
 
@@ -267,8 +269,6 @@
 #define PI 3.141593f
 #define PI2 (2 * PI)
 #define RPM_TO_RAD (PI2 / 60)                // 将转速(RPM)转换为角速度(rad/s)  1 rpm = 2pi/60 rad/s
-#define RPM_TO_VEL (PI * wheel_diameter / 60)  // 将转速(RPM)转换为轮子线速度(m/s)
-#define VEL_TO_RPM (1 / RPM_TO_VEL)            // 将轮子线速度(m/s)转换为转速(RPM)
 #define M2006_REDUCTION_RATIO 36.000000f     // 定义M2006电机的减速比
 #define M3508_REDUCTION_RATIO 15.76f     // 定义M3508电机的减速比
 

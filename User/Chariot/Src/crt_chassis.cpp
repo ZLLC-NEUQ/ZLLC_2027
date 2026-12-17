@@ -480,7 +480,9 @@ void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity
     // 带宽按Step0架空数据下调(原wo=40/wc=15)：架空时正解算车速逐拍跳变0.16~0.22m/s，
     // 力纹波≈(wc/b0)×测速噪声，wc=15时已到27~30N并反复顶满±150N。
     // 先取wo=25/wc=8上地面，确认里程计干净后再逐步提回10~15
-    LADRC_Velocity_X.Init(LADRC_Order_1, 0.02773f, 25.0f, 8.0f, 170.0f, 0.002f);
+    // 带宽扫描(2026-12-17 落地横移): wc=8 跟随RMS0.679/滞后101ms → wc=10 0.592/59ms →
+    // wc=12 0.650/57ms(限幅占比回到89%)。wc=10 为拐点, 再高只是更频繁打满170N限幅, 故选 10
+    LADRC_Velocity_X.Init(LADRC_Order_1, 0.02773f, 25.0f, 10.0f, 170.0f, 0.002f);
     // 扰动估计z2限幅4m/s^2(≈144N)：旋转/单轮打滑时正解车速失真，z2会累积出不存在的
     // 恒定扰动(实测达-2m/s^2→凭空输出60~80N)，限幅后可显著减小虚假恒力
     LADRC_Velocity_X.Set_Z2_Max(4.0f);
@@ -491,7 +493,9 @@ void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity
 
     // Y速度环一阶LADRC：x环同参起步(wo=25/wc=8)实测跟随0.72→0.98但力纹波std36→113、频繁贴150N限幅，
     // 故降带宽 wo=25→15(ESO别追那么紧)、wc=8→5(降增益减力纹波), z2限幅维持4
-    LADRC_Velocity_Y.Init(LADRC_Order_1, 0.02773f, 15.0f, 5.0f, 170.0f, 0.002f);
+    // 带宽扫描(2026-12-17 落地前后换向): wc=5 跟随RMS0.708/滞后126ms → 7: 0.646/70ms →
+    // 9: 0.456/59ms/力纹波18.7N/限幅66% → 11: 0.595/63ms/限幅83%(退化)。wc=9 为拐点
+    LADRC_Velocity_Y.Init(LADRC_Order_1, 0.02773f, 15.0f, 9.0f, 170.0f, 0.002f);
     LADRC_Velocity_Y.Set_Z2_Max(4.0f);
 
     // 偏航环：输出扭矩；Kp=30，限幅49N·m取纯转向起步克服静摩擦所需上限
@@ -509,6 +513,9 @@ void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity
     // 注意: 不要按"b0 0.5→1.5 保持手感"改, 那等于放弃 z2 补偿落地率的提升。
     // 历史实测(旧η下): b0=0.28 使纹波放大4倍, 该"扭矩-角加速度"回归 R²仅0.337 不可作依据。
     // z2限幅20rad/s^2(≈40N*m)；wo*T=0.084<<0.3，离散稳定
+    // 带宽扫描(2026-12-17 原地小陀螺): wc=3.72 与 5.0 的阶跃到90%时间几乎相同(620 vs 636ms),
+    // 互相关滞后指标反而变差; 限幅占比仅3~5%(扭矩没打满49N·m), 说明瓶颈在力矩落地效率η而非带宽,
+    // 提 wc 只会放大噪声。故维持 3.72（等效环路增益 η·wc/b0=7.44，与旧车甜点 7.45 一致）
     LADRC_Omega.Init(LADRC_Order_1, 0.40f, 42.0f, 3.72f, 49.0f, 0.002f);
     LADRC_Omega.Set_Z2_Max(20.0f);
 

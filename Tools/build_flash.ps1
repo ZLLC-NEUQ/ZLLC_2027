@@ -35,7 +35,8 @@ param(
     [string]$Uv4 = "E:\Keil5\UV4\UV4.exe",
     [string]$OpenOcd = "openocd",
     [string]$InterfaceCfg = "interface/cmsis-dap.cfg",
-    [string]$TargetCfg = "target/stm32h7x.cfg"
+    [string]$TargetCfg = "target/stm32h7x.cfg",
+    [int]$Speed = 1000
 )
 
 $ErrorActionPreference = "Stop"
@@ -93,7 +94,7 @@ if (-not $BuildOnly)
     $progCmd = "program $hexArg verify reset exit"
 
     $flash = Start-Process -FilePath $ocdExe `
-                           -ArgumentList "-f $InterfaceCfg -f $TargetCfg -c `"$progCmd`"" `
+                           -ArgumentList "-f $InterfaceCfg -f $TargetCfg -c `"adapter speed $Speed`" -c `"$progCmd`"" `
                            -NoNewWindow -Wait -PassThru `
                            -RedirectStandardOutput $stdOut -RedirectStandardError $stdErr
 
