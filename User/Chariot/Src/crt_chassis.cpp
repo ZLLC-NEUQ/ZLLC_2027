@@ -495,6 +495,9 @@ void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity
     // 故降带宽 wo=25→15(ESO别追那么紧)、wc=8→5(降增益减力纹波), z2限幅维持4
     // 带宽扫描(2026-12-17 落地前后换向): wc=5 跟随RMS0.708/滞后126ms → 7: 0.646/70ms →
     // 9: 0.456/59ms/力纹波18.7N/限幅66% → 11: 0.595/63ms/限幅83%(退化)。wc=9 为拐点
+    // 注: 2026-12-17 试过把 b0 改成实测"指令力->加速度"回归值 0.0236(1/m=0.0373 x eta0.70 x 力分配0.80),
+    // 实测跟随不变(0.664 vs 0.669)但滞后从57ms恶化到92ms、力纹波18.2N -> b0 与 ESO 耦合,
+    // 不能直接照搬线性回归值, 维持 0.02773(按 36kg 标称, 与内环整定一致)
     LADRC_Velocity_Y.Init(LADRC_Order_1, 0.02773f, 15.0f, 9.0f, 170.0f, 0.002f);
     LADRC_Velocity_Y.Set_Z2_Max(4.0f);
 
@@ -1725,9 +1728,11 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
         // 侧向a=比力+g·sin(tilt)，坡上静止残差应≈0
         {
             float sg_climb = -(IMU->Get_Rad_Roll() - IMU_ROLL_OFFSET_DEG * 0.0174532925f); //抬头为正(与f_lim坡道修正同源)
-            float sg_tilt  =  IMU->Get_Rad_Pitch() - IMU_PITCH_OFFSET_DEG * 0.0174532925f; //右倾为正
+            float sg_tilt  =  IMU->Get_Rad_Pitch() - IMU_PITCH_OFFSET_DEG * 0.0174532925f; //左倾为正(2026-12-17实测)
             float sg_a_fwd =  Ins_Accel_Y_b - GRAVITY_ACCELERATE * sinf(sg_climb);
-            float sg_a_lat =  Ins_Accel_X_b + GRAVITY_ACCELERATE * sinf(sg_tilt);
+            // 注意: 左倾(Pitch>0)时加速度计左向分量读到 +g·sin，必须减去才得到真实侧向加速度；
+            // 原代码为 "+"，符号与实测相反（该功能当前关闭，修正后备开启）
+            float sg_a_lat =  Ins_Accel_X_b - GRAVITY_ACCELERATE * sinf(sg_tilt);
             float sg_v_roll[STEERING_WHEEL_NUM];
             for (int i = 0; i < STEERING_WHEEL_NUM; i++)
             {

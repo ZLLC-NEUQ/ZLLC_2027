@@ -60,7 +60,9 @@
 // 轮速29Hz陷波滤波：旧车C620霍尔估速抖动整定，换车后传动谐振频率必变，先关
 #define CHASSIS_WHEEL_NOTCH 0
 // 牵引力控制(打滑反馈收缩摩擦圆)：阈值与μN模型均为旧车整定，新底盘先关
-#define CHASSIS_TC 0
+// 2026-12-17 开启试运行：当前轮速噪声0.23m/s，判据(v_roll−v_plane)经0.05系数低通(≈0.33s)
+// 压噪；若出现"力被误砍、加速更肉"则回退并调大 CHASSIS_TC_SLIP_V
+#define CHASSIS_TC 1
 // 运动中转位摩擦圆侧向预算：切向额度=μN·sqrt(1-(δ/δ_sat)²)，仅轮速>0.2m/s启用；
 // δ_sat待90°转弯测试标定
 #define CHASSIS_FRICTION_CIRCLE_LAT 0
@@ -179,9 +181,11 @@
 
 // 牵引力控制(打滑反馈)：模型摩擦圆钳位零裕度，贴满μN易打滑；轮向贴地(δ小)时
 // 用滚动-平移速度差判纵向打滑，按比例收缩该轮摩擦圆，缺额由重分配转给有裕度轮
-#define CHASSIS_TC_SLIP_V    0.10f   // 打滑判定基准阈值(m/s)，零速时生效
+#define CHASSIS_TC_SLIP_V    0.20f   // 打滑判定基准阈值(m/s)，零速时生效
+                                     // 2026-12-17: 原0.10在轮速噪声0.23m/s下常态触发，
+                                     // 开启后滞后57→118ms、跟随+14%，故抬到噪声之上
 #define CHASSIS_TC_VK        0.35f   // 速度缩放系数：判据=SLIP_V+VK×|轮面平移速度|
-#define CHASSIS_TC_GAIN      15.0f   // 削减增益(1/(m/s))：slip超阈值0.067m/s即砍满
+#define CHASSIS_TC_GAIN      8.0f    // 削减增益(1/(m/s))：原15过于激进，减半使收缩更温和
 #define CHASSIS_TC_DELTA_MAX 0.20f   // 舵向误差小于此(rad)才判纵向打滑，大δ侧偏不介入
 #define CHASSIS_TC_CMD_V_MIN 0.15f   // 平移指令模低于此TC退出，防止转位时砍力自锁
 
@@ -228,9 +232,12 @@
 
 // ==================== 实测重心标定（三秤支持力反算；未标定时保持0）====================
 // 秤读数(kg)：M0=前轮 M1=左后 M2=右后
-#define COM_CALIB_M0    12.668f
-#define COM_CALIB_M1    11.703f
-#define COM_CALIB_M2    11.691f
+// 2026-12-17 实测：前16.003 左后6.167 右后4.630，合计26.8kg
+// 注意右后轮仅4.63kg(17%)，其摩擦圆只有约25N，力分配时极易饱和；
+// 左右后差1.54kg(33%)导致重心左偏15mm，是原地旋转正反转不对称的主因
+#define COM_CALIB_M0    16.003f
+#define COM_CALIB_M1    6.167f
+#define COM_CALIB_M2    4.630f
 // 反算：X=POS_REAR_LAT*(M1-M2)/M(正=偏左)，Y=(POS_FRONT_FWD*M0+POS_REAR_FWD*(M1+M2))/M(正=偏前)
 // 注意：重心只用于逐轮静载分配(N)，解算原点由下方 ROT_CENTER_* 决定，二者已解耦
 #define COM_MASS_SUM    (COM_CALIB_M0 + COM_CALIB_M1 + COM_CALIB_M2)
@@ -244,7 +251,7 @@
 #define ROT_CENTER_Y   (POS_FRONT_FWD - ROT_CENTER_BEHIND_FRONT_M)   // 相对三角形质心 +0.085m(后轴前235mm)
 
 // 牵引约束：轮面切向力限幅 = Wheel_Traction_MU[i] × 该轮静载
-#define CHASSIS_TOTAL_MASS  36.062f   // 整车质量(kg)，未标定时均载回退用
+#define CHASSIS_TOTAL_MASS  26.8f     // 整车质量(kg)，2026-12-17 三秤实测(16.003+6.167+4.630)
 // IMU姿态零偏(度)：平地静止时读 INS.Roll/Pitch 填入，重力前馈会扣除
 // 2026-12-17 平地静止复标(IMU换位置后旧值已失效)：Roll -1.27°、Pitch -3.19°；
 // 同时实测抬车头 ΔRoll=-14.2°(负)、抬左侧 ΔPitch=+24.8°(正)，与 ff 公式方向一致
