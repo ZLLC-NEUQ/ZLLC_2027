@@ -132,6 +132,9 @@
 // 原SMIN=0.6仍给60%的力，1s内把航向甩偏12°(只走0.85m)，此后wz环压得回角速度也拉不回航向。
 // 舵向由独立电机驱动、不受该系数影响，压到0.10只是"先转正再出力"，代价约0.3s起步延迟。
 #define STEER_TURN_E0    0.25f   // 舵向误差下限(rad)：低于此值输出全部力
+// 注意：曾把 E1 放到 0.80、SMIN 提到 0.30 想让大角度转位时不断力，实测舵向0组稳态抖动
+// 由 std 0.003rad 恶化到 0.150rad(8.6°)、力纹波 1.7→3.4N——转位期间保留的力会通过地面
+// 反扭矩拖拽舵轴，与角度环互激成持续抖动。已回退：转位瞬间断力换稳态干净，是划算的取舍。
 #define STEER_TURN_E1    0.60f   // 舵向误差上限(rad)：高于此值输出最小力
 #define STEER_TURN_SMIN  0.10f   // 转位期间最小力比例
 #define STEER_TURN_RATE_DOWN  30.0f  // 力比例每秒最大下降速率
@@ -198,6 +201,13 @@
 // 驱动轮功率限制（W）：仅行进轮计入总功率，舵向轮不参与
 // 当前阶段固定 50W 调试，同时作为超电离线时的回退值；确认功率模型后再上调
 #define CHASSIS_DRIVE_POWER_LIMIT 50.0f // 行进轮功率上限(W)，与Max_Power_test同步
+// ===== 平移目标速度上限随功率预算缩放 =====
+// 目的：目标速度长期高于可达速度时，速度环一直贴限幅，巡航就把功率预算吃满，换向时没有余量。
+// 实测 50W 下平移平衡速度 1.24m/s；3508 空载转速对应的平移极速约 3.0m/s（再加大功率也不提速）。
+// 由 Power_Management.Max_Power 线性插值，超电放开到 200W 时上限自动放宽到 3.0m/s。
+#define CHASSIS_TARGET_V_50W     1.3f    // 50W 预算下的平移目标上限(m/s)
+#define CHASSIS_TARGET_V_P_FULL  200.0f  // 达到平移极速所需的功率预算(W)
+#define CHASSIS_TARGET_V_MAX     3.0f    // 平移极速上限(m/s)，受电机空载转速限制
 
 // b0标定参数：开环恒定力(N)、采样窗速度上下限(m/s)、最长施力时间(s)
 #define B0_CALIB_FORCE    30.0f
@@ -224,6 +234,14 @@
 #define COM_MASS_SUM    (COM_CALIB_M0 + COM_CALIB_M1 + COM_CALIB_M2)
 #define COM_OFFSET_X    (COM_MASS_SUM > 0.0f ? (POS_REAR_LAT * (COM_CALIB_M1 - COM_CALIB_M2) / COM_MASS_SUM) : 0.0f)
 #define COM_OFFSET_Y    (COM_MASS_SUM > 0.0f ? ((POS_FRONT_FWD * COM_CALIB_M0 + POS_REAR_FWD * (COM_CALIB_M1 + COM_CALIB_M2)) / COM_MASS_SUM) : 0.0f)
+
+// ==================== 解算旋转中心（云台基准）====================
+// 逆解/正解/力分配的力矩都以这里定义的原点为准：取前舵轮舵轴线正后方 214mm（云台处）、
+// 横向居中，使云台成为旋转中心。原实现把原点放在实测质心(COM_OFFSET_*)，重心标定只保留
+// 静载分配用途，不再决定解算中心。
+#define ROT_CENTER_BEHIND_FRONT_M  0.214f    // 旋转中心到前舵轮舵轴线的纵向距离(m)，在其正后方
+#define ROT_CENTER_X   0.0f                  // 旋转中心横向位置(m)，相对三角形质心，正=偏左
+#define ROT_CENTER_Y   (POS_FRONT_FWD - ROT_CENTER_BEHIND_FRONT_M)   // 相对三角形质心 +0.085m(后轴前235mm)
 
 // 牵引约束：轮面切向力限幅 = Wheel_Traction_MU[i] × 该轮静载
 #define CHASSIS_TOTAL_MASS  36.062f   // 整车质量(kg)，未标定时均载回退用
@@ -848,7 +866,7 @@ protected:
     // 驱动电机扭矩
     float Target_Wheel_Torque[STEERING_WHEEL_NUM];
 
-    // 实测重心相对解算中心的偏移(m)，未标定时为0
+    // 解算原点相对三角形质心的偏移(m)(初始化时由ROT_CENTER_X/Y写入，历史命名沿用Com_Offset)
     float Com_Offset_X = 0.0f;
     float Com_Offset_Y = 0.0f;
     // 各轮静态垂直载荷(N)：三秤标定值或均载回退

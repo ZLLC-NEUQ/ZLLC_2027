@@ -364,10 +364,13 @@ void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity
     Omega_Max = __Omega_Max;
     Steer_Power_Ratio = __Steer_Power_Ratio;
 
-    // 斜坡函数：控制周期2ms；X/Y加减速0.010(≈5m/s²，略高于150N/36kg≈4.2m/s²的物理上限，
-    // 避免目标速度跑得比车能跟的快、导致速度环长期贴限幅)；角速度0.08（加长斜坡平滑转向瞬态）
-    Slope_Velocity_X.Init(0.010f, 0.010f);
-    Slope_Velocity_Y.Init(0.010f, 0.010f);
+    // 斜坡函数：控制周期2ms；X/Y 加速 0.010(≈5m/s²)，减速/反向 0.020(≈10m/s²)。
+    // 反向段单独加倍：换向时必须先过零，实测平移换向"斜坡耗时"占指令延迟 0.43~0.70s 的大头；
+    // 目标已限到 1.3m/s，0.020 使 +1.3→0 只需 0.13s。减速段加快不会造成冲击——
+    // 50W 功率限制下车体实际加速度仅 0.2~0.7m/s²，目标跳变只是让误差更早建立。
+    // 角速度 0.08（加长斜坡平滑转向瞬态）
+    Slope_Velocity_X.Init(0.010f, 0.020f);
+    Slope_Velocity_Y.Init(0.010f, 0.020f);
     Slope_Omega.Init(0.08f, 0.08f);
     // 状态机初始化（均在2ms控制周期内tick）
     Wiggle_Breakaway.Init();
@@ -431,9 +434,10 @@ void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity
     Wheel_Pos_X[1] = POS_REAR_LAT;  Wheel_Pos_Y[1] = POS_REAR_FWD;    // 左后轮
     Wheel_Pos_X[2] = -POS_REAR_LAT; Wheel_Pos_Y[2] = POS_REAR_FWD;    // 右后轮
 
-    // 重心化：按三秤反算的重心偏移，将解算中心由三角形几何重心平移到真实质心
-    Com_Offset_X = COM_OFFSET_X;
-    Com_Offset_Y = COM_OFFSET_Y;
+    // 原点平移：解算中心由三角形几何重心平移到前舵轮舵轴线正后方214mm(云台处)，
+    // 使云台成为旋转中心；正解/逆解/力分配共用这套坐标，改这一处即整体一致
+    Com_Offset_X = ROT_CENTER_X;
+    Com_Offset_Y = ROT_CENTER_Y;
     for (uint8_t w = 0; w < STEERING_WHEEL_NUM; w++)
     {
         Wheel_Pos_X[w] -= Com_Offset_X;
@@ -471,11 +475,12 @@ void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity
     // 打滑由f_lim逐轮钳位+滑轮降权兜底
     PID_Velocity_X.Init(75.0f, 60.0f, 0.0f, 0.0f, 30.0f, 170.0f, 0.0f, 0.0f, 0.15f, 0.002f);
 
-    // 一阶LADRC：b0=1/整车质量=1/36.062kg=0.02773；限幅150N
+    // 一阶LADRC：b0=1/整车质量=1/36.062kg=0.02773；限幅170N，与总摩擦圆(186N)匹配——
+    // 原150N在平移换向的低速段(功率有余量)先于摩擦圆饱和，白丢了可用力
     // 带宽按Step0架空数据下调(原wo=40/wc=15)：架空时正解算车速逐拍跳变0.16~0.22m/s，
     // 力纹波≈(wc/b0)×测速噪声，wc=15时已到27~30N并反复顶满±150N。
     // 先取wo=25/wc=8上地面，确认里程计干净后再逐步提回10~15
-    LADRC_Velocity_X.Init(LADRC_Order_1, 0.02773f, 25.0f, 8.0f, 150.0f, 0.002f);
+    LADRC_Velocity_X.Init(LADRC_Order_1, 0.02773f, 25.0f, 8.0f, 170.0f, 0.002f);
     // 扰动估计z2限幅4m/s^2(≈144N)：旋转/单轮打滑时正解车速失真，z2会累积出不存在的
     // 恒定扰动(实测达-2m/s^2→凭空输出60~80N)，限幅后可显著减小虚假恒力
     LADRC_Velocity_X.Set_Z2_Max(4.0f);
@@ -486,7 +491,7 @@ void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity
 
     // Y速度环一阶LADRC：x环同参起步(wo=25/wc=8)实测跟随0.72→0.98但力纹波std36→113、频繁贴150N限幅，
     // 故降带宽 wo=25→15(ESO别追那么紧)、wc=8→5(降增益减力纹波), z2限幅维持4
-    LADRC_Velocity_Y.Init(LADRC_Order_1, 0.02773f, 15.0f, 5.0f, 150.0f, 0.002f);
+    LADRC_Velocity_Y.Init(LADRC_Order_1, 0.02773f, 15.0f, 5.0f, 170.0f, 0.002f);
     LADRC_Velocity_Y.Set_Z2_Max(4.0f);
 
     // 偏航环：输出扭矩；Kp=30，限幅49N·m取纯转向起步克服静摩擦所需上限
@@ -698,9 +703,12 @@ void Class_Steering_Wheel_Chassis::Set_Chassis_Kalman_Measure(float value1, floa
 float tmp_Velocity_Vx, tmp_Velocity_Vy, tmp_Omega;
 float Ins_Accel_X_b, Ins_Accel_Y_b;
 float wwx, wwy;
-// IMU离心补偿偏移：质心相对IMU的位移，按IMU物理轴命名(X前/Y左)
-// 实测r=(x左,y前)=(-0.0021,+0.0403)，故H7_X=-r_y=-0.0403，H7_Y=-r_x=+0.0021
-// 校验：匀速原地自转(质心加速度应为0)时wwx/wwy应≈0，若反号则两值取反
+// IMU离心补偿偏移：解算旋转中心(云台，见 crt_chassis.h 的 ROT_CENTER_*)相对IMU的位移，
+// 按IMU物理轴命名(X前/Y左)。补偿公式 a_ref = a_imu − H7_Offset·ω²，故 H7_Offset = −r。
+// 历史值按"质心"标定：r=(x左,y前)=(-0.0021,+0.0403)，故H7_X=-r_y=-0.0403，H7_Y=-r_x=+0.0021。
+// 注意：解算原点已由质心前移到云台(约+77mm)，且本车IMU安装位置与原版不同(仅方向一致)，
+//       该值不随原点平移递推，需按云台参考点实测重标；未重标前仅保留原值，勿按质心推算。
+// 校验：架空匀速原地自转(云台处加速度应为0)时wwx/wwy应≈0，若反号则两值取反
 float H7_Offset_X = -0.0403f, H7_Offset_Y = 0.0021f, Distance_Offset = 0.0f;
 
 // 重力前馈调试观测（OZONE Watch）：架空抬车头/侧倾确认符号后再启用前馈
@@ -1751,10 +1759,21 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
         // 静止冻结：指令与实测都接近0时复位观测器（清z1/z2并输出0）。
         // 旋转/横移/单轮打滑时正解车速失真，ESO会把失真积分成虚假扰动，
         // 实测静止时z2≈-2m/s^2、凭空输出60~80N，触发摩擦圆饱和与"有的轮飞转有的不转"
+        // 冻结判据需连续保持30周期(60ms)才生效：平移换向过零瞬间斜坡目标与实测速度同时落进
+        // 阈值，若当拍就Reset，会把ESO状态和输出力一起清零、重新建立需要时间，实测表现为
+        // 换向中段"力断档"(|LADRC输出|min 多次为0)。真静止时多等60ms无副作用。
+        static uint16_t vx_idle_cnt = 0;
+        static uint16_t vy_idle_cnt = 0;
         const bool vx_idle = (fabsf(Slope_Velocity_X.Get_Out() + vpx_inject) < 0.05f)
                           && (fabsf(Now_Velocity_X) < 0.08f);
+        const bool vy_idle = (fabsf(Slope_Velocity_Y.Get_Out()) < 0.05f)
+                          && (fabsf(Now_Velocity_Y) < 0.08f);
+        vx_idle_cnt = vx_idle ? ((vx_idle_cnt < 30) ? (uint16_t)(vx_idle_cnt + 1) : 30) : 0;
+        vy_idle_cnt = vy_idle ? ((vy_idle_cnt < 30) ? (uint16_t)(vy_idle_cnt + 1) : 30) : 0;
+        const bool vx_freeze = (vx_idle_cnt >= 30);
+        const bool vy_freeze = (vy_idle_cnt >= 30);
 
-        if (vx_idle)
+        if (vx_freeze)
         {
             LADRC_Velocity_X.Reset();
         }
@@ -1765,9 +1784,7 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
             LADRC_Velocity_X.TIM_Adjust_PeriodElapsedCallback();
         }
 
-        const bool vy_idle = (fabsf(Slope_Velocity_Y.Get_Out()) < 0.05f)
-                          && (fabsf(Now_Velocity_Y) < 0.08f);
-        if (vy_idle)
+        if (vy_freeze)
         {
             LADRC_Velocity_Y.Reset();
         }
@@ -1811,8 +1828,8 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
         float force_x, force_y, torque_omega;
 
 #if CHASSIS_LOOP_LADRC
-        force_x      = vx_idle ? 0.0f : LADRC_Velocity_X.Get_Out();
-        force_y      = vy_idle ? 0.0f : LADRC_Velocity_Y.Get_Out();
+        force_x      = vx_freeze ? 0.0f : LADRC_Velocity_X.Get_Out();
+        force_y      = vy_freeze ? 0.0f : LADRC_Velocity_Y.Get_Out();
         torque_omega = wz_idle ? 0.0f : LADRC_Omega.Get_Out();
 #else
         force_x      = PID_Velocity_X.Get_Out();
@@ -2207,6 +2224,31 @@ void Class_Steering_Wheel_Chassis::TIM_Calculate_PeriodElapsedCallback(Enum_Spri
     }
     // 仅行进轮计入功率，舵向轮不参与限制
     Power_Management.Max_Power = Chassis_Power_Limit;
+
+    // 平移目标速度上限跟随功率预算缩放（超电放开到 200W 时自动放宽，不再写死某个车速）：
+    // 50W→1.3m/s（实测平衡 1.24），200W 及以上→3.0m/s（电机空载转速限制）。
+    // 实测依据：目标写死 4.0/50W 时巡航即吃满 48W、换向反向到 90% 需 2.25s；
+    // 目标贴住预算值后过零延迟 0.78→0.21s、到 90% 2.25→1.19s。
+    {
+        static float V_Target_Max_Last = -1.0f;
+        if (fabsf(Power_Management.Max_Power - V_Target_Max_Last) > 0.5f)
+        {
+            V_Target_Max_Last = Power_Management.Max_Power;
+            float p_ratio = (V_Target_Max_Last - CHASSIS_DRIVE_POWER_LIMIT)
+                          / (CHASSIS_TARGET_V_P_FULL - CHASSIS_DRIVE_POWER_LIMIT);
+            if (p_ratio < 0.0f)
+            {
+                p_ratio = 0.0f;
+            }
+            else if (p_ratio > 1.0f)
+            {
+                p_ratio = 1.0f;
+            }
+            Velocity_X_Max = CHASSIS_TARGET_V_50W
+                           + (CHASSIS_TARGET_V_MAX - CHASSIS_TARGET_V_50W) * p_ratio;
+            Velocity_Y_Max = Velocity_X_Max;
+        }
+    }
 
     #ifdef AGV
     for (int i = 0; i < STEERING_WHEEL_NUM; i++)         // 数据传递（仅行进轮）

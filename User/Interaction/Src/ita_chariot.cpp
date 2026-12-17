@@ -54,8 +54,8 @@ void Class_Chariot::Init(float __DR16_Dead_Zone)
         //超电
         Chassis.Supercap.Referee = &Referee;
 
-        Chassis.Set_Velocity_X_Max(4.0f);
-        Chassis.Set_Velocity_Y_Max(4.0f);
+        // 平移目标速度上限由功率预算动态决定（见 crt_chassis.cpp 的 CHASSIS_TARGET_V_*）：
+        // 50W≈1.3m/s、200W≈3.0m/s，这里不再写死，避免超电放开功率后反而被限速
 
     #elif defined(GIMBAL)
         

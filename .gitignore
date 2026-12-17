@@ -42,3 +42,7 @@ __pycache__/
 # 忽略 Keil 构建日志
 MDK-ARM/build_*.log
 MDK-ARM/build_log.txt
+
+# 忽略 Keil 构建输出目录（固件/日志/中间文件，每次构建都变，不进版本库）
+# 需要留档的固件版本请另存到 Docs/ 或用 release 发布，不要放在 output 下
+MDK-ARM/output/
