@@ -71,6 +71,7 @@ DBG_EXT_NAMES = [
     "imu_roll_deg", "imu_pitch_deg",
     "omega_odom", "chassis_still",
     "yaw_angle", "omega_target_eff", "yaw_hold", "gyro_yaw_bias",
+    "steer_scale", "steer_emax",
 ]
 
 # 每个预置 = 若干 (符号名, 通道名列表) 块
