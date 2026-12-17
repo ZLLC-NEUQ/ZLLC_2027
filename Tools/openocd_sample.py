@@ -69,7 +69,7 @@ DBG_EXT_NAMES = [
     "imu_gyro_x", "imu_gyro_y", "imu_gyro_z",
     "imu_accel_x", "imu_accel_y", "imu_accel_z",
     "imu_roll_deg", "imu_pitch_deg",
-    "omega_odom",
+    "omega_odom", "chassis_still",
 ]
 
 # 每个预置 = 若干 (符号名, 通道名列表) 块

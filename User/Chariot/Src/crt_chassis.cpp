@@ -83,9 +83,10 @@ static float vofa_t = 0.0f;
  *       [23..25]IMU陀螺原始X/Y/Z轴(rad/s) [26..28]IMU加速度原始X/Y/Z轴(m/s^2,含重力)
  *       [29][30]IMU解算Roll/Pitch(度)
  *       [31]里程计正解算的偏航角速度(rad/s，与vofa_ch[6]的陀螺反馈对比用)
+ *       [32]整车静止标志(1=三轮线速<0.03m/s持续100ms，陀螺零偏学习/偏航环冻结的门控)；
  *       （[18]~[20]用于对比磁编角度/DM编码器角度、定位抖动来源；[21][22]用于Y环LADRC观测；
  *         [23]~[30]用于IMU轴向标定与杠杆臂标定；[31]用于偏航反馈源对比，均不参与控制） */
-#define DBG_EXT_NUM 32
+#define DBG_EXT_NUM 33
 float dbg_ext[DBG_EXT_NUM];
 #endif
 
@@ -776,7 +777,33 @@ void Class_Steering_Wheel_Chassis::Chassis_Speed_Estimate()
     wwx = Ins_Accel_X_b;
     wwy = Ins_Accel_Y_b;
 
-    
+    // 整车静止判定：三轮滚动线速都接近0且连续保持100ms(2ms×50)才置位。
+    // 用轮速而不是里程计wz：直行时真实慢偏航仅0.02~0.05rad/s，里程计同样落在该区间，
+    // 若拿它判静止，陀螺零偏学习会把真实偏航吃掉，偏航环永远看不到航向漂移
+    {
+        float wheel_v_max = 0.0f;
+        for (int i = 0; i < STEERING_WHEEL_NUM; i++)
+        {
+            float wheel_v = fabsf(Motor_Wheel[i].Get_Now_Omega_Radian()) * Wheel_Radius[i];
+            if (wheel_v > wheel_v_max)
+            {
+                wheel_v_max = wheel_v;
+            }
+        }
+        if (wheel_v_max < CHASSIS_STILL_WHEEL_V)
+        {
+            if (Chassis_Still_Cnt < 50)
+            {
+                Chassis_Still_Cnt++;
+            }
+        }
+        else
+        {
+            Chassis_Still_Cnt = 0;
+        }
+        Chassis_Still = (Chassis_Still_Cnt >= 50) ? 1 : 0;
+    }
+
 
 #if CHASSIS_BYPASS_KALMAN
     // 绕过卡尔曼：直接使用轮式里程计（Vx/Vy/Wz 全部来自三轮轮速逆解算，不依赖IMU）
@@ -788,8 +815,9 @@ void Class_Steering_Wheel_Chassis::Chassis_Speed_Estimate()
     // 会被偏航环wc放大成扭矩抖动。刻度系数见 CHASSIS_GYRO_YAW_SCALE，零偏静止在线估计。
     if (IMU->Get_IMU_Status() != IMU_Status_DISABLE)
     {
-        // 静止判据用里程计wz：车不转时陀螺读数即零偏，缓慢跟随以抵消温漂(τ≈2s)
-        if (fabsf(tmp_Omega) < 0.05f)
+        // 零偏只在车体真正静止时学习(三轮都不转)，缓慢跟随以抵消温漂(τ≈2s)。
+        // 禁止用里程计wz判静止：直行缓慢跑偏时里程计wz也<0.05，会把真实偏航学成零偏
+        if (Chassis_Still)
         {
             Gyro_Yaw_Bias += 0.001f * (IMU->Get_Gyro_Yaw() - Gyro_Yaw_Bias);
         }
@@ -810,6 +838,7 @@ void Class_Steering_Wheel_Chassis::Chassis_Speed_Estimate()
     Now_Velocity_Y = Chassis_Speed_Kalman.FilteredValue[1];
     Now_Omega      = Chassis_Speed_Kalman.FilteredValue[4];
 #endif
+
 }
 
 /**
@@ -1556,9 +1585,12 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
             LADRC_Velocity_Y.TIM_Adjust_PeriodElapsedCallback();
         }
 
-        // 静止冻结: wz目标与实测都接近0时复位, 避免ESO把里程计横摆失真积分成虚假扰动
+        // 静止冻结: wz目标与实测都接近0、且车体真正静止(三轮不转)时复位，避免ESO把里程计横摆
+        // 失真积分成虚假扰动。必须带Chassis_Still：直行时wz目标恒为0、实测也常常<0.08，
+        // 只按这两条判会把行驶中的偏航环整环Reset，漂移得不到任何纠正
         const bool wz_idle = (fabsf(Slope_Omega.Get_Out()) < 0.05f)
-                          && (fabsf(Now_Omega) < 0.08f);
+                          && (fabsf(Now_Omega) < 0.08f)
+                          && Chassis_Still;
         if (wz_idle)
         {
             LADRC_Omega.Reset();
@@ -1865,16 +1897,32 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
             else if (f[i] < -f_lim[i]) f[i] = -f_lim[i];
             dbg_f_cmd[i] = f[i];            // 打滑排查: 与dbg_f_lim对比, 钳位触发即摩擦圆饱和
         }
+        // 空转参考：三轮 |ω| 的中位数。防超速的本意是"单轮飞转"(打滑/架空时被同向力推着飞转)，
+        // 原判据拿"目标轮速"当基准：松杆/减杆时斜坡目标瞬间掉下来、车还在惯性滑行，
+        // 会被判成超速而把三轮驱动同时清零(实测占行驶帧13%，个别段72%)，
+        // 偏航环输出再大也没有执行器可用，车靠惯性滑成一条弧线
+        float wheel_abs[STEERING_WHEEL_NUM];
+        for (int i = 0; i < STEERING_WHEEL_NUM; i++)
+        {
+            wheel_abs[i] = fabsf(Motor_Wheel[i].Get_Now_Omega_Radian());
+        }
+        float wheel_abs_min = wheel_abs[0];
+        float wheel_abs_max = wheel_abs[0];
+        for (int i = 1; i < STEERING_WHEEL_NUM; i++)
+        {
+            if (wheel_abs[i] < wheel_abs_min) { wheel_abs_min = wheel_abs[i]; }
+            if (wheel_abs[i] > wheel_abs_max) { wheel_abs_max = wheel_abs[i]; }
+        }
+        float wheel_abs_med = wheel_abs[0] + wheel_abs[1] + wheel_abs[2] - wheel_abs_min - wheel_abs_max;
+
         for (int i = 0; i < STEERING_WHEEL_NUM; i++)
         {
             // 切向力→转子扭矩，乘机械滚动方向符号
             float wheel_now = Motor_Wheel[i].Get_Now_Omega_Radian();
             float drive_tq = f[i] * Wheel_Radius[i] * Wheel_Roll_Sign[i];
-            // 防超速：实测轮速已超过目标(同向且超出裕度)时，取消驱动力矩，只保留回拉。
-            // 力控架构没有任何轮级限速，单轮打滑/架空时会被同向力一直推着飞转
-            // (实测目标-4rad/s冲到-52)，并污染正解车速估计形成正反馈；仅靠小阻尼
-            // 抵不过分配来的4N·m驱动力矩，故此处直接切断驱动。
-            if (fabsf(wheel_now) > fabsf(Target_Wheel_Omega[i]) + WHEEL_OVERSPEED_MARGIN
+            // 防超速：本周期该轮明显快于其余两轮的中位数(同向且超出裕度)才切断，只打断"单轮飞转"；
+            // 三轮一起快于斜坡目标属于正常惯性滑行，不切断(原判据实测目标-4rad/s冲到-52的工况仍会被抓)
+            if (wheel_abs[i] > wheel_abs_med + WHEEL_OVERSPEED_MARGIN
                 && wheel_now * Target_Wheel_Omega[i] > 0.0f)
             {
                 drive_tq = 0.0f;
@@ -2094,6 +2142,7 @@ void Class_Steering_Wheel_Chassis::TIM_Calculate_PeriodElapsedCallback(Enum_Spri
     dbg_ext[29] = IMU->Get_Angle_Roll();                    //解算Roll 度
     dbg_ext[30] = IMU->Get_Angle_Pitch();                   //解算Pitch 度
     dbg_ext[31] = Now_Omega_Odometry;                       //里程计偏航角速度rad/s(对比陀螺反馈)
+    dbg_ext[32] = (float)Chassis_Still;                     //整车静止标志(直行时应为0=偏航环未被冻结)
     #endif
 
     Supercap.Set_Supercap_Control_Status(Supercap_Control_Status_ENABLE);

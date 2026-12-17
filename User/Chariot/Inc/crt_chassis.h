@@ -108,9 +108,18 @@
 // 速度估计ω列归一化特征长度(m)：ω项系数是长度量级(≈0.27m)，不归一化会被λ过度压制，
 // 实测架空旋转时轮速等效6.1rad/s而估计只有2.5rad/s，导致旋转环提前收力、轮子超速
 #define SPEED_EST_OMEGA_LEN 0.30f
-#define STEER_TURN_E0    0.10f   // 舵向误差下限(rad)：低于此值输出全部力
+// 整车静止判据(m/s)：三轮滚动线速都低于此值且连续保持100ms才认为车体静止。
+// 陀螺零偏学习与偏航环静止冻结统一用它做门控，禁止再用"里程计wz小"判静止：
+// 直行时真实慢偏航只有0.02~0.05rad/s，里程计同样落在这个区间，零偏学习(τ≈2s)
+// 会在几秒内把真实偏航学成零偏，偏航环再也看不到航向漂移
+#define CHASSIS_STILL_WHEEL_V   0.03f
+
+// 转位期间出力门控：舵向还没转正就满力会把车顶歪。实测从Y形自锁(后轮±62°)大杆量起步时，
+// 原SMIN=0.6仍给60%的力，1s内把航向甩偏12°(只走0.85m)，此后wz环压得回角速度也拉不回航向。
+// 舵向由独立电机驱动、不受该系数影响，压到0.10只是"先转正再出力"，代价约0.3s起步延迟。
+#define STEER_TURN_E0    0.25f   // 舵向误差下限(rad)：低于此值输出全部力
 #define STEER_TURN_E1    0.60f   // 舵向误差上限(rad)：高于此值输出最小力
-#define STEER_TURN_SMIN  0.6f    // 转位期间最小力比例：起步时保留60%扭矩，确保纯转向能转动
+#define STEER_TURN_SMIN  0.10f   // 转位期间最小力比例
 #define STEER_TURN_RATE_DOWN  30.0f  // 力比例每秒最大下降速率
 #define STEER_TURN_RATE_UP    50.0f  // 力比例每秒最大上升速率（转位完成后快速恢复满扭矩）
 #define STEER_OUT_SLEW     3000.0f   // 舵向PID输出每2ms周期最大变化量（防抖动）
@@ -784,7 +793,12 @@ protected:
     float Now_Omega = 0.0f;
     // 里程计正解算的角速度(诊断与IMU掉线回退用)
     float Now_Omega_Odometry = 0.0f;
-    // 陀螺yaw零偏在线估计：静止(里程计wz≈0)时缓慢跟随，抵消温漂
+    // 整车静止标志(1=三轮线速均<CHASSIS_STILL_WHEEL_V且连续保持100ms)
+    // 在Chassis_Speed_Estimate内更新，陀螺零偏学习与偏航环冻结共用
+    uint8_t Chassis_Still = 0;
+    // 静止判定保持计数(2ms tick)
+    uint16_t Chassis_Still_Cnt = 0;
+    // 陀螺yaw零偏在线估计：仅车体真静止(Chassis_Still)时缓慢跟随，抵消温漂
     float Gyro_Yaw_Bias = 0.0f;
     // 直驱下的目标角速度
     float Target_Drive_Omega = 0.0f;
