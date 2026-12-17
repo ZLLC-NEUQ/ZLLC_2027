@@ -433,15 +433,19 @@ void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity
     // 偏航环：输出扭矩；Kp=30，限幅49N·m取纯转向起步克服静摩擦所需上限
     PID_Omega.Init(30.0f, 0.0f, 0.0f, 0.0f, 10.0f, 49.0f, 0.0f, 0.0f, 0.00f, 0.002f);
 
-    // 偏航环一阶LADRC: b0=1/J, 取理论 J≈2kg·m² => b0=0.5
-    // 注意: 曾按"扭矩-角加速度"回归试过 b0=0.28, 实测同转速下扭矩纹波 2.1→8.3N·m(放大4倍)。
-    // 原因是 u≈(wc/b0)·e, b0 与 wc 同处一个环路增益里: 14/0.5=28 是实测甜点, 14/0.28=50 噪声放大过度。
-    // 该回归 R² 仅0.337, 不足以定 b0, 不要再用它当依据。
-    // 实测调参(2026-12-16, 原地旋转)：wo15/wc5 滞后355ms/误差RMS0.652 → wo30/wc10 滞后130ms/0.631
-    // (PID基线 滞后180ms/1.128)。提带宽换来滞后下降，代价是扭矩std 29.6→34.5N·m(反馈wz为轮速里程计，噪声被放大)
-    // 2026-12-16 第二次: 反馈源改为陀螺(CHASSIS_WZ_GYRO)后噪声降2~3倍, 再提一档到 wo42/wc14
-    // z2限幅20rad/s^2(约40N*m, 低于49限幅)；wo*T=0.084<<0.3，离散稳定
-    LADRC_Omega.Init(LADRC_Order_1, 0.5f, 42.0f, 14.0f, 49.0f, 0.002f);
+    // 偏航环一阶LADRC: b0 应取"指令→角加速度"的真实增益 η/J (η=力分配力矩通道实现率)
+    // 历史 b0=0.5 是在 η=0.266(力矩行未归一化)下的取值, 与真实 η/J=0.133 失配3.76倍:
+    // ESO 只能把这部分失配当成扰动吸收, 导致 z2 扰动补偿的"落地率"只有 η/b0=0.53,
+    // 即算出来的补偿力矩一半多都落不了地; 实测直行仍有 0.039rad/s(每米偏4.5°)的
+    // 持续弧线, 而偏航环已把指令顶到 -32N·m(落地8.5N·m)仍扳不回——执行侧效率太低。
+    // 现力矩行归一化后 η≈0.80 → b0=η/J=0.80/2=0.40, z2 补偿落地率提到 2.0(×3.76);
+    // 同时按比例降 Kp 保持实测甜点的比例增益 η·Kp/b0=0.266×14/0.5=7.45N·m/(rad/s):
+    //   Kp = 7.45×0.40/0.80 = 3.72 → 噪声放大与原版一致, 扰动抑制能力提升约3.8倍。
+    // 力矩上限同时由 13N·m 提到 0.8×49≈39N·m(物理上限33.5N·m)。
+    // 注意: 不要按"b0 0.5→1.5 保持手感"改, 那等于放弃 z2 补偿落地率的提升。
+    // 历史实测(旧η下): b0=0.28 使纹波放大4倍, 该"扭矩-角加速度"回归 R²仅0.337 不可作依据。
+    // z2限幅20rad/s^2(≈40N*m)；wo*T=0.084<<0.3，离散稳定
+    LADRC_Omega.Init(LADRC_Order_1, 0.40f, 42.0f, 3.72f, 49.0f, 0.002f);
     LADRC_Omega.Set_Z2_Max(20.0f);
 
     Kalman_Filter_Init(&Chassis_Speed_Kalman, 6, 0, 6);
@@ -1731,10 +1735,14 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
 
         // 3×3力分配矩阵（虚功一致性，与正运动学共用同一矩阵结构）
         // [Fx, Fy, τ]ᵀ = Aᵀ · [f0, f1, f2]ᵀ  →  f = (Aᵀ)⁻¹ · [Fx, Fy, τ]ᵀ
-        // M 为 A 的转置：M[0][i]=sinα_i, M[1][i]=cosα_i, M[2][i]=y_i·sinα_i - x_i·cosα_i
+        // M 为 A 的转置：M[0][i]=sinα_i, M[1][i]=cosα_i, M[2][i]=(y_i·sinα_i - x_i·cosα_i)/L
+        // 力矩行必须与力行同量级再进阻尼最小二乘：力臂(≈0.27m)和sin/cos(≈1)一起加同一个λ=0.39，
+        // τ通道会被压到只剩26.6%实现率(指令49N·m只落地13N·m，实测每米偏13.5°)，而Fy还有88.5%。
+        // 统一除以特征长度后三通道一致(τ→80%)，与正运动学里ω列的归一化是同一处理。
+        // 注意 F_vec 的力矩项必须同步除以 L，f 仍是真实轮端力N，物理合成 ΣM_real·f = τ 不受影响。
 
         float M[3][3];
-        float F_vec[3] = {force_x, force_y, torque_omega};
+        float F_vec[3] = {force_x, force_y, torque_omega / SPEED_EST_OMEGA_LEN};
         float f[3];
 
         for (int i = 0; i < STEERING_WHEEL_NUM; i++)
@@ -1742,7 +1750,8 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
             float alpha = Steer_Get_Angle(i);
             M[0][i] = sinf(alpha);                                    // sinα_i
             M[1][i] = cosf(alpha);                                    // cosα_i
-            M[2][i] = Wheel_Pos_Y[i] * sinf(alpha) - Wheel_Pos_X[i] * cosf(alpha); // y_i·sinα_i - x_i·cosα_i
+            M[2][i] = (Wheel_Pos_Y[i] * sinf(alpha) - Wheel_Pos_X[i] * cosf(alpha))
+                    / SPEED_EST_OMEGA_LEN;                            // (y_i·sinα_i - x_i·cosα_i)/L
         }
 
         // 阻尼最小二乘力分配：f = M转置 · (M·M转置 + λI)的逆 · F
