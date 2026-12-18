@@ -49,6 +49,7 @@ enum Enum_Supercap_Usage_Stratage : uint8_t
 {
     Supercap_Usage_Stratage_Referee_BufferPower = 0,
     Supercap_Usage_Stratage_Supercap_BufferPower,
+    Supercap_Usage_Stratage_Fixed, // 固定功率：直接使用外部设定的 Referee_MaxPower，不依赖裁判/能量缓冲
 };
 enum Enum_PowerLimit_Type : uint8_t
 {
@@ -149,7 +150,7 @@ protected:
 
     //读变量
     float Referee_BufferPower;
-    float Referee_MaxPower;
+    float Referee_MaxPower = 50.0f;
     //超级电容状态
     Enum_Supercap_Status Supercap_Status = Supercap_Status_DISABLE;
     //超级电容使用策略

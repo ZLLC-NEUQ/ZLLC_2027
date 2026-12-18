@@ -79,7 +79,11 @@ extern uint32_t SystemCoreClock;
 #define configTOTAL_HEAP_SIZE                   ( ( size_t ) ( 64 * 1024 ) )
 #define configMAX_TASK_NAME_LEN                 ( 16 )
 #define configMAX_PRIORITIES                    ( 32 )
-#define configUSE_PORT_OPTIMISED_TASK_SELECTION 1
+/* 1 = 端口优化的位掩码选择；0 = 扫描 uxTopReadyPriority 序号。
+ * SEGGER Ozone 3.52 的 FreeRTOS 插件把 uxTopReadyPriority 直接当作最高
+ * 优先级序号，位掩码(如 0x40000000)会使其循环 10 亿次卡死。
+ * 32 个优先级下改为 0 的开销可忽略，且保持 Ozone 任务视图可用。 */
+#define configUSE_PORT_OPTIMISED_TASK_SELECTION 0
 
 #if (configMAX_PRIORITIES <= 8)
 #error "Robot task priorities require configMAX_PRIORITIES > 8"

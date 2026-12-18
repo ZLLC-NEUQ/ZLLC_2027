@@ -33,6 +33,7 @@ virtualFolder:
         - path: User/Device/Src/dvc_djimotor.cpp
         - path: User/Device/Src/dvc_dmmotor.cpp
         - path: User/Device/Src/dvc_dr16.cpp
+        - path: User/Device/Src/dvc_Fs_i6x.cpp
         - path: User/Device/Src/dvc_dwt.cpp
         - path: User/Device/Src/dvc_performance.cpp
         - path: User/Device/Src/dvc_imu.cpp
@@ -65,6 +66,7 @@ virtualFolder:
       files:
         - path: User/Algorithm/Src/alg_filter.cpp
         - path: User/Algorithm/Src/alg_fsm.cpp
+        - path: User/Algorithm/Src/alg_ladrc.cpp
         - path: User/Algorithm/Src/alg_MahonyAHRS.cpp
         - path: User/Algorithm/Src/alg_pid.cpp
         - path: User/Algorithm/Src/alg_slope.cpp

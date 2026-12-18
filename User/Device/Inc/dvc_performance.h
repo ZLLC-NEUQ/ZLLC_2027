@@ -87,6 +87,8 @@ extern volatile Struct_Performance_Timing IMU_Task_Timing;
 extern volatile Struct_Performance_Timing Background_Timing;
 extern volatile Struct_Performance_Timing Alive_Timing;
 extern volatile Struct_Performance_Timing Chassis_Speed_Estimate_Timing;
+/** 底盘 2ms 控制全链耗时（斜坡+测速+逆解+力分配+功率限制）。 */
+extern volatile Struct_Performance_Timing Chassis_Control_Timing;
 
 extern volatile Struct_Performance_Frequency Control_Frequency;
 extern volatile Struct_Performance_Frequency IMU_Frequency;

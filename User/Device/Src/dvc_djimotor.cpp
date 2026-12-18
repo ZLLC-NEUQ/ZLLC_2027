@@ -261,6 +261,12 @@ void Class_DJI_Motor_GM6020::Data_Process()
     int16_t delta_encoder;
     uint16_t tmp_encoder;
     int16_t tmp_omega, tmp_torque, tmp_temperature;
+
+    // Init() 之前 CAN 已开始接收, 此时绑定的总线对象无效, 直接丢弃该帧
+    if (CAN_Manage_Object == nullptr)
+    {
+        return;
+    }
     Struct_DJI_Motor_CAN_Data *tmp_buffer = (Struct_DJI_Motor_CAN_Data *)CAN_Manage_Object->Rx_Buffer.Data;
 
     //处理大小端
@@ -486,6 +492,12 @@ void Class_DJI_Motor_C610::Data_Process()
     int16_t delta_encoder;
     uint16_t tmp_encoder;
     int16_t tmp_omega, tmp_torque, tmp_temperature;
+
+    //Init() 之前 CAN 已开始接收, 此时绑定的总线对象无效, 直接丢弃该帧
+    if (CAN_Manage_Object == nullptr)
+    {
+        return;
+    }
     Struct_DJI_Motor_CAN_Data *tmp_buffer = (Struct_DJI_Motor_CAN_Data *)CAN_Manage_Object->Rx_Buffer.Data;
 
     //处理大小端
@@ -662,6 +674,12 @@ void Class_DJI_Motor_C620::Data_Process()
     int16_t delta_encoder;
     uint16_t tmp_encoder;
     int16_t tmp_omega, tmp_torque, tmp_temperature;
+
+    //Init() 之前 CAN 已开始接收, 此时绑定的总线对象无效, 直接丢弃该帧
+    if (CAN_Manage_Object == nullptr)
+    {
+        return;
+    }
     Struct_DJI_Motor_CAN_Data *tmp_buffer = (Struct_DJI_Motor_CAN_Data *)CAN_Manage_Object->Rx_Buffer.Data;
 
     //处理大小端
@@ -855,6 +873,10 @@ void Class_DJI_Motor_C620_Steer::TIM_Alive_PeriodElapsedCallback_MA600()
         MA600_Status = MA600_Status_ENABLE;
     }
     MA_Pre_Flag = MA_Flag;
+
+    // 同步大疆电机本体在线状态(Flag/Pre_Flag/DJI_Motor_Status)
+    // 缺这一步会导致 Pre_Flag 永远停在 0、DJI_Motor_Status 恒为 DISABLE
+    Class_DJI_Motor_C620::TIM_Alive_PeriodElapsedCallback();
 }
 // void Class_DJI_Motor_C620_Steer::MA600_Data_Process(Struct_CAN_Rx_Buffer *CAN_RxMessage)
 // {

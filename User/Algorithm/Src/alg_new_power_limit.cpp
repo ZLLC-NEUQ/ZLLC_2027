@@ -1,11 +1,11 @@
-/**
+﻿/**
  * @file alg_power_limit.h
  * @author qyx
  * @brief 自适应功率限制算法
- * @version V1.1
- * @date 2026-10-30 27赛季定稿
+ * @version 1.2
+ * @date
  *
- * @copyright ZLLC 2027
+ * @copyright ZLLC 2025
  *
  */
 
@@ -16,7 +16,7 @@
 /* Private types -------------------------------------------------------------*/
 /* Private variables ---------------------------------------------------------*/
 
-/* Private function declarations ---------------------------------------------*/
+/* Private function declarations -------------------------------------------*/
 static inline bool floatEqual(float a, float b) { return fabs(a - b) < 1e-5f; }
 static inline float rpm2av(float rpm) { return rpm * (float)PI / 30.0f;}           //omega 转换成 rpm
 static inline float av2rpm(float av) { return av * 30.0f / (float)PI; }
@@ -192,85 +192,44 @@ float Class_Power_Limit::Calculate_Toque(float omega, float power, float torque,
 void Class_Power_Limit::Power_Task(Struct_Power_Management &power_management)
 {
 #ifdef AGV
-    //需要分配的理论转向舵，行进舵功率，和预测的真实功率
-    float theoretical_sum_mot = 0, theoretical_sum_dir = 0, theoretical_sum = 0;
-    float scaled_sum_mot = 0, scaled_sum_dir = 0;
+    //2026-10新方案：舵向电机不参与功率限制（直接透传），全部功率预算给行进电机
+    float theoretical_sum_mot = 0, theoretical_sum = 0;
+    float scaled_sum_mot = 0;
 
-    // 分别计算动力和转向电机的理论功率
-    for (uint8_t i = 0; i < 8; i++)
+    // 仅计算行进电机的理论功率（Motor_Data[0..2]，舵向电机数据不再参与）
+    for (uint8_t i = 0; i < 3; i++)
     {
         power_management.Motor_Data[i].theoretical_power =
             Calculate_Theoretical_Power(power_management.Motor_Data[i].feedback_omega,
                                         power_management.Motor_Data[i].torque,
                                         i);
         theoretical_sum += power_management.Motor_Data[i].theoretical_power;
-        //只计入大于0的功率，小于0的不参与分配
+        //只计入大于0的功率，小于0的（再生制动）不参与分配
         if (power_management.Motor_Data[i].theoretical_power > 0)
         {
-            if (i >= 4) // 转向电机
-            {
-                theoretical_sum_dir += power_management.Motor_Data[i].theoretical_power;
-            }
-            else // 动力电机
-            {
-                theoretical_sum_mot += power_management.Motor_Data[i].theoretical_power;
-            }
+            theoretical_sum_mot += power_management.Motor_Data[i].theoretical_power;
         }
     }
 
-    // 新的功率分配逻辑
-    float scale_mot = 1.0f, scale_dir = 1.0f;
-    float dir_power_limit = power_management.Max_Power * 0.8f; // 转向电机功率上限
-    float mot_power_limit = 0.0f;                                     // 动力电机功率上限，动态计算
-
-    // 首先分配转向电机功率
-    if (theoretical_sum_dir > dir_power_limit)
+    // 行进电机功率收缩系数：总需求超过Max_Power时等比收缩
+    float scale_mot = 1.0f;
+    if (theoretical_sum_mot > power_management.Max_Power)
     {
-        // 转向功率需求超过限制，按限制分配
-        scale_dir = dir_power_limit / theoretical_sum_dir;
-        mot_power_limit = power_management.Max_Power - dir_power_limit;
-    }
-    else
-    {
-        // 转向功率需求未超限制，全部分配
-        scale_dir = 1.0f;
-        // 剩余功率全部分配给动力电机
-        mot_power_limit = power_management.Max_Power - theoretical_sum_dir;
-    }
-
-    // 然后分配动力电机功率
-    if (theoretical_sum_mot > mot_power_limit)
-    {
-        scale_mot = mot_power_limit / theoretical_sum_mot;
-    }
-    else
-    {
-        scale_mot = 1.0f;
+        scale_mot = power_management.Max_Power / theoretical_sum_mot;
     }
 
     // 应用收缩系数并更新输出
-    for (uint8_t i = 0; i < 8; i++)
+    for (uint8_t i = 0; i < 3; i++)
     {
-        float scale = (i >= 4) ? scale_dir : scale_mot;
-
         if(power_management.Motor_Data[i].theoretical_power < 0){
             power_management.Motor_Data[i].scaled_power = power_management.Motor_Data[i].theoretical_power;
             power_management.Motor_Data[i].output       = power_management.Motor_Data[i].pid_output;
             continue;
         }
-        else{
-            power_management.Motor_Data[i].scaled_power =
-                power_management.Motor_Data[i].theoretical_power * scale;
-        }
 
-        if (i >= 4)
-        {
-            scaled_sum_dir += power_management.Motor_Data[i].scaled_power;
-        }
-        else
-        {
-            scaled_sum_mot += power_management.Motor_Data[i].scaled_power;
-        }
+        power_management.Motor_Data[i].scaled_power =
+            power_management.Motor_Data[i].theoretical_power * scale_mot;
+        scaled_sum_mot += power_management.Motor_Data[i].scaled_power;
 
         power_management.Motor_Data[i].output =
             Calculate_Toque(power_management.Motor_Data[i].feedback_omega,
@@ -285,7 +244,7 @@ void Class_Power_Limit::Power_Task(Struct_Power_Management &power_management)
     }
 
     power_management.Theoretical_Total_Power = theoretical_sum;
-    power_management.Scaled_Total_Power = scaled_sum_mot + scaled_sum_dir;
+    power_management.Scaled_Total_Power = scaled_sum_mot;
 
     //Calculate_Power_Coefficient(power_management.Actual_Power, power_management.Motor_Data);
 #else

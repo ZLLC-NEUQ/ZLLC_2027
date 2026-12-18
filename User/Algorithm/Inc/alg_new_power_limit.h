@@ -1,11 +1,11 @@
-/**
+﻿/**
  * @file alg_power_limit.h
  * @author qyx
  * @brief 自适应功率限制算法
- * @version V1.1
- * @date 2026-10-30 27赛季定稿
+ * @version 1.2
+ * @date
  *
- * @copyright ZLLC 2027
+ * @copyright ZLLC 2025
  *
  */
 
@@ -70,9 +70,9 @@ typedef struct
     float Total_error;              
 
     #ifdef AGV
-    Struct_Power_Motor_Data Motor_Data[8]; // 舵轮底盘八个电机，分为四组，默认偶数索引值的电机为转向电机，奇数索引值的电机为动力电机
+    Struct_Power_Motor_Data Motor_Data[6]; // 舵轮底盘六个电机，索引0~2为轮向电机，3~5为舵向电机
     #else
-    Struct_Power_Motor_Data Motor_Data[4]; // 舵轮底盘八个电机，分为四组，默认偶数索引值的电机为转向电机，奇数索引值的电机为动力电机
+    Struct_Power_Motor_Data Motor_Data[4]; // 普通底盘四个电机
     #endif
 
 } Struct_Power_Management;
@@ -104,8 +104,8 @@ protected:
     float ErrorUp;                //高于error，直接按error分配功率，防止功率乱吃，分配错误
 
     float k1 = 0.0150000001f;
-    float k2 = 535.00f;
-    float k3 = 6.50f / 8.00f;
+    float k2 = 500.00f;   // 铜损系数: 2026-10-23堵转单点标定(570→500): 堵转时模型50W实测总线仅45W, 铜损项高估~10%; 待jt_pow数据精确校准
+    float k3 = 2.30f / 3.00f;
     float k4 = 1.0f;
     RLS<2> rls{1e-5f, 0.9999f};
 

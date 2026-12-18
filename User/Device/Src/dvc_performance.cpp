@@ -16,6 +16,7 @@ volatile Struct_Performance_Timing IMU_Task_Timing = {};
 volatile Struct_Performance_Timing Background_Timing = {};
 volatile Struct_Performance_Timing Alive_Timing = {};
 volatile Struct_Performance_Timing Chassis_Speed_Estimate_Timing = {};
+volatile Struct_Performance_Timing Chassis_Control_Timing = {};
 
 volatile Struct_Performance_Frequency Control_Frequency = {};
 volatile Struct_Performance_Frequency IMU_Frequency = {};
