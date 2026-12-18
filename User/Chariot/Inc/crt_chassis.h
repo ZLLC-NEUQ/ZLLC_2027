@@ -138,6 +138,16 @@
 #define CHASSIS_TARGET_V_P_FULL  200.0f // 达到平移极速所需功率(W)
 #define CHASSIS_TARGET_V_MAX     3.0f   // 平移极速(m/s)
 
+// 力/力矩限幅与功率预算对齐：机械功率 P≈F·v，按当前车速把需求压到可落地范围，
+// 避免把远超预算的需求丢给力分配（需求贴摩擦圆会扭曲合力方向）
+#define CHASSIS_FORCE_CAP_MAX     170.0f // 最大力限幅(N)，与总摩擦圆匹配
+#define CHASSIS_FORCE_CAP_MIN     40.0f  // 最小力限幅(N)，保低速加速与跟踪
+#define CHASSIS_TORQUE_CAP_MAX    49.0f  // 最大力矩限幅(N·m)
+#define CHASSIS_TORQUE_CAP_MIN    12.0f  // 最小力矩限幅(N·m)
+#define CHASSIS_CAP_V_FLOOR       0.40f  // 计算力限幅时的速度下限(m/s)，避免除零
+#define CHASSIS_CAP_W_FLOOR       0.50f  // 计算力矩限幅时的角速度下限(rad/s)
+#define CHASSIS_CAP_LPF           0.02f  // 限幅用速度的低通系数(≈0.1s)
+
 // b0标定参数：恒力(N)、采样窗速度(m/s)、最长施力时间(s)
 #define B0_CALIB_FORCE    30.0f
 #define B0_CALIB_V_START  0.10f

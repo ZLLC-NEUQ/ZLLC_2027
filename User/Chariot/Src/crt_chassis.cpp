@@ -417,7 +417,7 @@ void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity
     PID_Velocity_X.Init(75.0f, 60.0f, 0.0f, 0.0f, 30.0f, 170.0f, 0.0f, 0.0f, 0.15f, 0.002f);
 
     // X速度环 LADRC：b0=1/m=0.02773，wo=25、wc=10，输出限幅170N
-    LADRC_Velocity_X.Init(LADRC_Order_1, 0.02773f, 25.0f, 10.0f, 170.0f, 0.002f);
+    LADRC_Velocity_X.Init(LADRC_Order_1, 0.02773f, 25.0f, 10.0f, CHASSIS_FORCE_CAP_MAX, 0.002f);
     // z2限幅4m/s^2：车速失真时抑制虚假恒定扰动
     LADRC_Velocity_X.Set_Z2_Max(4.0f);
 
@@ -425,14 +425,14 @@ void Class_Steering_Wheel_Chassis::Init(float __Velocity_X_Max, float __Velocity
     PID_Velocity_Y.Init(75.0f, 60.0f, 0.0f, 0.0f, 30.0f, 170.0f, 0.0f, 0.0f, 0.15f, 0.002f);
 
     // Y速度环 LADRC：b0=1/m=0.02773，wo=15、wc=9，输出限幅170N
-    LADRC_Velocity_Y.Init(LADRC_Order_1, 0.02773f, 15.0f, 9.0f, 170.0f, 0.002f);
+    LADRC_Velocity_Y.Init(LADRC_Order_1, 0.02773f, 15.0f, 9.0f, CHASSIS_FORCE_CAP_MAX, 0.002f);
     LADRC_Velocity_Y.Set_Z2_Max(4.0f);
 
     // 偏航环：PID 版本（备用）
     PID_Omega.Init(30.0f, 0.0f, 0.0f, 0.0f, 10.0f, 49.0f, 0.0f, 0.0f, 0.00f, 0.002f);
 
     // 偏航环 LADRC：b0=η/J=0.40（力矩行已归一化），wo=42、wc=3.72，限幅49N·m
-    LADRC_Omega.Init(LADRC_Order_1, 0.40f, 42.0f, 3.72f, 49.0f, 0.002f);
+    LADRC_Omega.Init(LADRC_Order_1, 0.40f, 42.0f, 3.72f, CHASSIS_TORQUE_CAP_MAX, 0.002f);
     LADRC_Omega.Set_Z2_Max(20.0f);
 
     Kalman_Filter_Init(&Chassis_Speed_Kalman, 6, 0, 6);
@@ -1525,6 +1525,27 @@ void Class_Steering_Wheel_Chassis::Force_Speed_Resolution()
             force_y += dbg_ff_y;
         }
 #endif
+
+        // 力/力矩限幅与功率预算对齐：P≈F·v，按当前车速把需求压到"能落地"的范围。
+        // 固定 170N 会让分配器长期贴摩擦圆、扭曲合力方向，实际执行又只剩约1/3
+        {
+            float p_budget = (Power_Management.Max_Power > 0.0f)
+                           ? Power_Management.Max_Power : CHASSIS_DRIVE_POWER_LIMIT;
+            static float v_cap_lpf = 0.0f;
+            static float w_cap_lpf = 0.0f;
+            float v_abs = sqrtf(Now_Velocity_X * Now_Velocity_X + Now_Velocity_Y * Now_Velocity_Y);
+            v_cap_lpf += CHASSIS_CAP_LPF * (v_abs - v_cap_lpf);
+            w_cap_lpf += CHASSIS_CAP_LPF * (fabsf(Now_Omega) - w_cap_lpf);
+
+            float f_cap = p_budget / fmaxf(v_cap_lpf, CHASSIS_CAP_V_FLOOR);
+            float t_cap = p_budget / fmaxf(w_cap_lpf, CHASSIS_CAP_W_FLOOR);
+            f_cap = fminf(fmaxf(f_cap, CHASSIS_FORCE_CAP_MIN), CHASSIS_FORCE_CAP_MAX);
+            t_cap = fminf(fmaxf(t_cap, CHASSIS_TORQUE_CAP_MIN), CHASSIS_TORQUE_CAP_MAX);
+
+            force_x      = fminf(fmaxf(force_x, -f_cap), f_cap);
+            force_y      = fminf(fmaxf(force_y, -f_cap), f_cap);
+            torque_omega = fminf(fmaxf(torque_omega, -t_cap), t_cap);
+        }
 
         // ============ 2. 转位削力：舵向尚未转正时按比例收力 ============
         // 舵轮转向新方向的过程中，按最大舵向误差衰减合力与力矩，抑制转位瞬间的抖动
