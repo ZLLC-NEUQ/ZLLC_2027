@@ -76,46 +76,41 @@ void Chassis_Device_CAN1_Callback(Struct_CAN_Rx_Buffer *CAN_RxMessage)
 	can[0]++;
     switch (CAN_RxMessage->Header.Identifier)
     {
-        case (0x201):
-        {;
-            chariot.Chassis.Motor_Wheel[0].CAN_RxCpltCallback(CAN_RxMessage->Data);
-        }
-        break;
-        case (0x203):
-        {
-            chariot.Chassis.Motor_Wheel[1].CAN_RxCpltCallback(CAN_RxMessage->Data);
-        }
-        break;
-        case (0x205):
-        {
-            chariot.Chassis.Motor_Wheel[2].CAN_RxCpltCallback(CAN_RxMessage->Data);
-        }
-        break;
-        case (0x207):
-        {
-            chariot.Chassis.Motor_Wheel[3].CAN_RxCpltCallback(CAN_RxMessage->Data);
-        }
-        break;	
-        case (0x202):
-        {
-            chariot.Chassis.Motor_Steer[0].CAN_RxCpltCallback(CAN_RxMessage->Data);
-        }
-        break;
-        case (0x204):
-        {
-            chariot.Chassis.Motor_Steer[1].CAN_RxCpltCallback(CAN_RxMessage->Data);
-        }
-        break;					
-        case (0x206):
+        case (0x201): // 2 组舵向（DJI ID 1）
         {
             chariot.Chassis.Motor_Steer[2].CAN_RxCpltCallback(CAN_RxMessage->Data);
         }
         break;
-        case (0x208):
+        case (0x204): // 0 组 DM2325 反馈（Master ID）
         {
-            chariot.Chassis.Motor_Steer[3].CAN_RxCpltCallback(CAN_RxMessage->Data);
+            chariot.Chassis.Motor_Steer_DM.CAN_RxCpltCallback(CAN_RxMessage->Data);
         }
-        break;						
+        break;
+        case (0x205): // 2 组行进（DJI ID 5）
+        {
+            chariot.Chassis.Motor_Wheel[2].CAN_RxCpltCallback(CAN_RxMessage->Data);
+        }
+        break;
+        case (0x206): // 0 组行进（DJI ID 6）
+        {
+            chariot.Chassis.Motor_Wheel[0].CAN_RxCpltCallback(CAN_RxMessage->Data);
+        }
+        break;
+        case (0x207): // 1 组行进（DJI ID 7）
+        {
+            chariot.Chassis.Motor_Wheel[1].CAN_RxCpltCallback(CAN_RxMessage->Data);
+        }
+        break;
+        case (0x208): // 1 组舵向（DJI ID 8）
+        {
+            chariot.Chassis.Motor_Steer[1].CAN_RxCpltCallback(CAN_RxMessage->Data);
+        }
+        break;
+        case (0x67): // 超电接收（与底盘同在CAN1）
+        {
+            chariot.Chassis.Supercap.CAN_RxCpltCallback(CAN_RxMessage->Data);
+        }
+        break;
     }
 }
 #endif
@@ -128,33 +123,8 @@ void Chassis_Device_CAN1_Callback(Struct_CAN_Rx_Buffer *CAN_RxMessage)
 void Chassis_Device_CAN2_Callback(Struct_CAN_Rx_Buffer *CAN_RxMessage)
 {
 	can[1]++;
-    switch (CAN_RxMessage->Header.Identifier)
-    {
-        case (0x77): // 留给上板通讯
-        {
-            chariot.CAN_Chassis_Rx_Gimbal_Callback(CAN_RxMessage->Data);
-        }
-        break;
-        case (0x78):
-        {
-            PERF_EVENT(CAN_Gimbal_Rx_Frequency);
-            chariot.CAN_Chassis_Rx_Gimbal_Callback_1();
-        }
-        break;
-        case (0x79):
-        {
-            chariot.CAN_Chassis_Rx_Gimbal_Callback_2();
-        }
-        break;						
-        case(0x141)://给yaw进行通信
-        { 
-            if(CAN_RxMessage->Data[1] != 0)
-            {
-                chariot.Motor_Yaw.CAN_RxCpltCallback(CAN_RxMessage->Data);
-            }
-        }
-        break;	 
-    }
+    (void)CAN_RxMessage;
+    // 单底盘无云台，CAN2暂无接收设备
 }
 #endif
 /* CAN3留给磁编*/ 
@@ -164,29 +134,19 @@ void Chassis_Device_CAN3_Callback(Struct_CAN_Rx_Buffer *CAN_RxMessage)
 	can[2]++;
     switch (CAN_RxMessage->Header.Identifier)
     {
-        case(0xD1):
-        {
-            chariot.Chassis.Motor_Steer[0].MA600_Data_Process(CAN_RxMessage);
-        }
-        break;
-        case(0xD2):
-        {
-            chariot.Chassis.Motor_Steer[1].MA600_Data_Process(CAN_RxMessage);
-        }
-        break;
-        case(0xD3):
+        case(0xD1): // 2 组磁编（板号 1）
         {
             chariot.Chassis.Motor_Steer[2].MA600_Data_Process(CAN_RxMessage);
         }
         break;
-        case(0xD4):
+        case(0xD2): // 0 组磁编（板号 2）
         {
-            chariot.Chassis.Motor_Steer[3].MA600_Data_Process(CAN_RxMessage);
-        }   
-        break;     
-        case (0x67)://超电接收
+            chariot.Chassis.Motor_Steer_DM.MA600_Data_Process(CAN_RxMessage);
+        }
+        break;
+        case(0xD4): // 1 组磁编（板号 4）
         {
-            chariot.Chassis.Supercap.CAN_RxCpltCallback(CAN_RxMessage->Data);
+            chariot.Chassis.Motor_Steer[1].MA600_Data_Process(CAN_RxMessage);
         }
         break;
     }
@@ -320,7 +280,7 @@ void Device_SPI2_Callback(uint8_t *Tx_Buffer, uint8_t *Rx_Buffer, uint16_t Lengt
 }
 
 
-#ifdef GIMBAL
+#if defined(GIMBAL) || defined(CHASSIS)
 /**
  * @brief UART5遥控器回调函数
  *
@@ -330,10 +290,17 @@ void Device_SPI2_Callback(uint8_t *Tx_Buffer, uint8_t *Rx_Buffer, uint16_t Lengt
 void DR16_UART5_Callback(uint8_t *Buffer, uint16_t Length)
 {
     if (!chariot.DR16.DR16_UART_RxCpltCallback(Buffer, Length)) { return; }
+#ifdef GIMBAL
     //底盘 云台 发射机构 的控制策略
     chariot.TIM_Control_Callback();
+#elif defined(CHASSIS)
+    //单底盘遥控器直连控制策略
+    chariot.Control_Chassis_Test();
+#endif
 }
+#endif
 
+#ifdef GIMBAL
 /**
  * @brief USART1遥控器回调函数
  *
@@ -528,7 +495,7 @@ void Task_UI_PublishSnapshot(void)
     snapshot.fric_status = chariot.Fric_Status;
     snapshot.pitch_angle = chariot.Gimbal_Tx_Pitch_Angle;
     snapshot.supercap_voltage = chariot.Chassis.Supercap.Get_Supercap_Charge_Percentage();
-    snapshot.chassis_gimbal_diff = chariot.Motor_Yaw.Get_Now_Angle();
+    snapshot.chassis_gimbal_diff = 0.0f;
     const BaseType_t result = xQueueOverwrite(xQueue_UI_Snapshot, &snapshot);
     configASSERT(result == pdPASS);
 #endif
@@ -553,6 +520,9 @@ extern "C" void Task_Init()
 
         //裁判系统
         UART_Init(&huart10, Referee_UART10_Callback, 128);//并未使用环形队列 尽量给长范围增加检索时间 减少丢包
+
+        //遥控器接收（单底盘直连）
+        UART_Init(&huart5, DR16_UART5_Callback, 18);
 
         //c板陀螺仪spi外设
         SPI_Init(&hspi2,Device_SPI2_Callback);

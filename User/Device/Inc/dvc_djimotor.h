@@ -458,8 +458,10 @@ protected:
     uint8_t Start_Falg = 0;
     //一圈编码器刻度
     uint16_t Encoder_Num_Per_Round = 8192;
-    //最大输出扭矩
-    uint16_t Output_Max = 8000;
+    //最大输出扭矩(电流指令满量程): C620协议±16384↔±20A, TORQUE方式公式
+    //Out=Target*Output_Max/((Gearbox*0.3*20)/19.2032) 以16384为满量程时恰好
+    //16384↔20A↔0.3*20=6N·m(轮端)全透明; 旧值8000/11000会使扭矩指令被静默缩小
+    uint16_t Output_Max = 16384;
 
     //内部变量
 
@@ -519,6 +521,9 @@ public:
     void MA600_Data_Process(Struct_CAN_Rx_Buffer *CAN_RxMessage);
 
     void TIM_Alive_PeriodElapsedCallback_MA600();
+
+    // 外部直接改写输出后重新发送CAN帧（供底盘舵向输出变化率限幅使用）
+    inline void ReOutput() { Output(); }
 
 		
 	
