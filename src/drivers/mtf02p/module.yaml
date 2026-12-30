@@ -1,0 +1,38 @@
+module_name: MicoAir MTF-02P
+serial_config:
+    - command: mtf02p start -d ${SERIAL_DEV}
+      port_config_param:
+        name: SENS_MTF02P_CFG
+        group: Sensors
+
+parameters:
+    - group: Sensors
+      definitions:
+        MTF02P_AID:
+            description:
+                short: MTF-02P MSPv2 sensor publications
+                long: |
+                    Keep the raw mtf02p topic in all modes. Only use the standard
+                    sensor topics with a downward sensor and verified calibration.
+                    Changing the mode requires a driver restart.
+            type: enum
+            values:
+                0: Raw diagnostics only
+                1: Range only
+                2: Range and optical flow
+            min: 0
+            max: 2
+            default: 0
+            reboot_required: true
+        MTF_RAD_CNT:
+            description:
+                short: MTF-02P MSPv2 radians per motion count
+                long: |
+                    Bench estimate for this installation, before SENS_FLOW_SCALE.
+                    Verify with pure roll and pitch rotations before using for navigation.
+            type: float
+            min: 0.0001
+            max: 0.02
+            decimal: 6
+            default: 0.00355
+            reboot_required: true

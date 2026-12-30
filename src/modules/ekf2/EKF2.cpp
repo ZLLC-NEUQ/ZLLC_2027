@@ -2385,7 +2385,19 @@ void EKF2::UpdateBaroSample(ekf2_timestamps_s &ekf2_timestamps)
 
 		_ekf.set_air_density(airdata.rho);
 
-		_ekf.setBaroData(baroSample{airdata.timestamp_sample, airdata.baro_alt_meter, reset});
+		// The producer publishes the correction before the corresponding raw air data.
+		while (_baro_thrust_compensation.timestamp < airdata.timestamp
+		       && _baro_thrust_compensation_sub.update(&_baro_thrust_compensation)) {}
+
+		const bool matching_correction = _baro_thrust_compensation.timestamp == airdata.timestamp
+						 && _baro_thrust_compensation.timestamp_sample == airdata.timestamp_sample
+						 && _baro_thrust_compensation.baro_device_id == airdata.baro_device_id;
+
+		const float altitude = matching_correction && _baro_thrust_compensation.valid
+				       && _baro_thrust_compensation.applied && PX4_ISFINITE(_baro_thrust_compensation.corrected_altitude_m)
+				       ? _baro_thrust_compensation.corrected_altitude_m : airdata.baro_alt_meter;
+
+		_ekf.setBaroData(baroSample{airdata.timestamp_sample, altitude, reset});
 
 		ekf2_timestamps.vehicle_air_data_timestamp_rel = (int16_t)((int64_t)airdata.timestamp / 100 -
 				(int64_t)ekf2_timestamps.timestamp / 100);

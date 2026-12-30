@@ -77,7 +77,10 @@ void FlightTaskManualAltitudeSmoothVel::_updateSetpoints()
 	// Has to be done before _updateTrajectories()
 	_updateTrajConstraints();
 
-	_smoothing.setVelSpFeedback(_velocity_setpoint_feedback(2));
+	// Releasing the height lock can precede the first controller feedback sample.
+	// Fall back to the vertical speed validated in ManualAltitude::updateInitialize().
+	const float feedback = _velocity_setpoint_feedback(2);
+	_smoothing.setVelSpFeedback(PX4_ISFINITE(feedback) ? feedback : _velocity(2));
 	_smoothing.setCurrentPositionEstimate(_position(2));
 
 	// Get yaw setpoint, un-smoothed position setpoints

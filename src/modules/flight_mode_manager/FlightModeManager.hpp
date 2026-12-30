@@ -45,6 +45,7 @@
 #include <uORB/SubscriptionCallback.hpp>
 #include <uORB/Publication.hpp>
 #include <uORB/topics/landing_gear.h>
+#include <uORB/topics/rc_channels.h>
 #include <uORB/topics/parameter_update.h>
 #include <uORB/topics/takeoff_status.h>
 #include <uORB/topics/trajectory_setpoint.h>
@@ -132,6 +133,10 @@ private:
 	int8_t _old_landing_gear_position{landing_gear_s::GEAR_KEEP};
 	uint8_t _takeoff_state{takeoff_status_s::TAKEOFF_STATE_UNINITIALIZED};
 
+	// This opportunity belongs to one takeoff, not to each recreated Position task.
+	bool _ak_takeoff_pending{false};
+	uORB::Subscription _ak_radio_sub{ORB_ID(rc_channels)};
+
 	bool _no_matching_task_error_printed{false};
 
 	perf_counter_t _loop_perf{perf_alloc(PC_ELAPSED, MODULE_NAME": cycle")}; ///< loop duration performance counter
@@ -156,6 +161,8 @@ private:
 	uORB::Publication<vehicle_constraints_s> _vehicle_constraints_pub{ORB_ID(vehicle_constraints)};
 
 	DEFINE_PARAMETERS(
-		(ParamInt<px4::params::MPC_POS_MODE>) _param_mpc_pos_mode
+		(ParamInt<px4::params::MPC_POS_MODE>) _param_mpc_pos_mode,
+		(ParamBool<px4::params::MPC_XY_VEL_RC>) _param_mpc_xy_vel_rc,
+		(ParamFloat<px4::params::CP_DIST>) _param_cp_dist
 	);
 };

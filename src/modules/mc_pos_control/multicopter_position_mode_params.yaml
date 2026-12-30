@@ -18,6 +18,34 @@ parameters:
         0: Direct velocity
         4: Acceleration based
       default: 4
+    MPC_AK_CH:
+      description:
+        short: Independent RC channel for AK control
+        long: |-
+          Zero disables companion control. Select an unused physical channel.
+          In airborne velocity-stick Position mode with live flow and range,
+          high on first entry after Altitude takeoff is accepted. Require
+          0.5 s of continuous valid targets after entry and after stream loss.
+          Switch off to cancel. Pilot override, RC loss, estimator faults
+          and mode changes require a new low to high transition. A flow or
+          range fusion gap below 0.2 s pauses control until both aiding and
+          targets have been continuously valid again for 0.5 s.
+      type: int32
+      min: 0
+      max: 18
+      default: 0
+    MPC_XY_VEL_RC:
+      description:
+        short: Horizontal velocity sticks in Position mode
+        long: |-
+          When enabled with MPC_POS_MODE 4, pitch and roll set horizontal
+          velocity linearly after the dead zone. Center to brake and hold position.
+          Uses MPC_VEL_MANUAL, directional limits and the EKF speed limit.
+          Vertical smoothing and Altitude mode are unchanged.
+          Disable to restore standard acceleration control. Collision prevention
+          (CP_DIST > 0) takes priority and uses standard acceleration control.
+      type: boolean
+      default: 0
     MPC_VEL_MANUAL:
       description:
         short: Maximum horizontal velocity setpoint in Position mode
@@ -64,7 +92,7 @@ parameters:
         short: Maximum horizontal acceleration
         long: |-
           With MPC_POS_MODE=0 it limits deceleration.
-          With MPC_POS_MODE=4 it is unused (see MPC_ACC_HOR).
+          With MPC_POS_MODE=4 and velocity sticks enabled it limits braking on release.
       type: float
       default: 5.0
       unit: m/s^2

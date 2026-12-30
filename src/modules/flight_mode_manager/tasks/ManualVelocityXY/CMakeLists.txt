@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: BSD-3-Clause
+px4_add_library(FlightTaskManualVelocityXY
+	FlightTaskManualVelocityXY.cpp
+	AkControl.cpp
+)
+target_link_libraries(FlightTaskManualVelocityXY PUBLIC FlightTaskManualAltitudeSmoothVel WeatherVane)
+target_include_directories(FlightTaskManualVelocityXY PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+px4_add_functional_gtest(SRC ManualVelocityXYTest.cpp LINKLIBS FlightTaskManualVelocityXY FlightTask geo)

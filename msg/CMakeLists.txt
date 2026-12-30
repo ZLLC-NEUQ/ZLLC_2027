@@ -46,7 +46,10 @@ set(msg_files
 	AdcReport.msg
 	Airspeed.msg
 	AirspeedWind.msg
+	AkControlStatus.msg
+	AkMotionTarget.msg
 	AutotuneAttitudeControlStatus.msg
+	BaroThrustCompensation.msg
 	BatteryInfo.msg
 	ButtonEvent.msg
 	CameraCapture.msg
@@ -139,6 +142,7 @@ set(msg_files
 	MagWorkerData.msg
 	ManualControlSwitches.msg
 	MavlinkLog.msg
+	Mtf02p.msg
 	MavlinkTunnel.msg
 	MessageFormatRequest.msg
 	MessageFormatResponse.msg

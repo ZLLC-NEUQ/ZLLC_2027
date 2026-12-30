@@ -58,6 +58,9 @@ if(NOT px4_constrained_flash_build)
 	)
 endif()
 
+# Append the task to preserve the existing task indices.
+list(APPEND flight_tasks_all ManualVelocityXY)
+
 # set the files to be generated
 set(files_to_generate
 	FlightTasks_generated.hpp

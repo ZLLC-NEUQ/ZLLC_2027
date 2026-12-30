@@ -40,6 +40,10 @@ add_subdirectory(MulticopterThrowLaunch)
 
 set(SRCS)
 
+if(CONFIG_EKF2_OPTICAL_FLOW AND CONFIG_EKF2_RANGE_FINDER)
+	list(APPEND SRCS OpticalFlowTakeoff.cpp)
+endif()
+
 if(CONFIG_SENSORS_VEHICLE_MAGNETOMETER)
 	list(APPEND SRCS mag_calibration.cpp)
 endif()
@@ -89,3 +93,7 @@ if(CONFIG_SENSORS_VEHICLE_MAGNETOMETER)
 	px4_add_unit_gtest(SRC mag_calibration_test.cpp LINKLIBS modules__commander)
 endif()
 px4_add_functional_gtest(SRC ModeManagementTest.cpp LINKLIBS modules__commander)
+if(CONFIG_EKF2_OPTICAL_FLOW AND CONFIG_EKF2_RANGE_FINDER)
+	px4_add_functional_gtest(SRC OpticalFlowTakeoffTest.cpp
+		LINKLIBS modules__commander health_and_arming_checks ArmAuthorization)
+endif()

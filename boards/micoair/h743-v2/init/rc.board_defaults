@@ -2,6 +2,7 @@
 #
 # board specific defaults
 #------------------------------------------------------------------------------
+param set-default COM_VBAT_LAND 8.9
 param set-default BAT1_A_PER_V 40
 param set-default BAT1_N_CELLS 4
 param set-default BAT1_V_CHARGED 4.2
@@ -18,6 +19,14 @@ set PRT_GPS2_ 1
 param set-default MAV_0_CONFIG 0
 param set-default MAV_2_CONFIG 104
 param set-default SER_TEL4_BAUD 115200
+
+# Start MTF-02P on UART4 (TELEM2) through rc.serial.
+param set-default SENS_MTF02P_CFG 102
+
+# Use the existing speed limits for velocity sticks in Position only.
+param set-default MPC_XY_VEL_RC 1
+# RC middle Position slot: pilot lifts off in Altitude before flow is ready.
+param set-default COM_OF_TK_SLOT 4
 
 param set-default IMU_GYRO_CUTOFF 80
 param set-default MC_PITCHRATE_K 0.4

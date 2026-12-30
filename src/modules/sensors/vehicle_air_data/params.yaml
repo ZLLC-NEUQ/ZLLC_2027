@@ -28,3 +28,58 @@ parameters:
       category: System
       type: boolean
       default: 1
+    SENS_BARO_TC:
+      description:
+        short: Motor-induced barometer pressure compensation
+        long: |-
+          Shadow mode logs the candidate without using it for height estimation.
+          Apply mode passes the compensated observation to EKF2. The model uses
+          the mean squared forward motor commands. Changes take effect while disarmed.
+      type: enum
+      values:
+        0: Disabled
+        1: Shadow (log only)
+        2: Apply to EKF2 barometer
+      default: 0
+    SENS_BARO_TC_K:
+      description:
+        short: Motor-induced pressure bias coefficient in pascals
+        long: |-
+          The predicted bias is this coefficient times the mean squared motor
+          command and is subtracted from measured pressure. A negative coefficient
+          corrects an apparent climb as motor output increases. Calibrate for the
+          specific airframe and thrust mapping. Changes take effect while disarmed.
+      type: float
+      default: 0
+      min: -1000
+      max: 1000
+      decimal: 1
+    SENS_BARO_TC_MAX:
+      description:
+        short: Maximum absolute motor pressure correction in pascals
+        long: Changes take effect while disarmed.
+      type: float
+      default: 30
+      min: 0
+      max: 100
+      decimal: 1
+    SENS_BARO_TC_TAU:
+      description:
+        short: Motor pressure correction filter time constant
+        long: Zero bypasses the filter. Changes take effect while disarmed.
+      type: float
+      default: 0
+      min: 0
+      max: 2
+      unit: s
+      decimal: 2
+    SENS_BARO_TC_N:
+      description:
+        short: Number of motor commands used for barometer correction
+        long: |-
+          Uses this many consecutive actuator_motors outputs starting at Motor 1.
+          Changes take effect while disarmed.
+      type: int32
+      default: 4
+      min: 1
+      max: 12

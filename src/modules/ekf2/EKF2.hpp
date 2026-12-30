@@ -99,6 +99,7 @@
 #endif // CONFIG_EKF2_AUXVEL
 
 #if defined(CONFIG_EKF2_BAROMETER)
+# include <uORB/topics/baro_thrust_compensation.h>
 # include <uORB/topics/vehicle_air_data.h>
 #endif // CONFIG_EKF2_BAROMETER
 
@@ -371,6 +372,8 @@ private:
 	float _last_baro_bias_published{};
 
 	uORB::Subscription _airdata_sub{ORB_ID(vehicle_air_data)};
+	uORB::Subscription _baro_thrust_compensation_sub{ORB_ID(baro_thrust_compensation)};
+	baro_thrust_compensation_s _baro_thrust_compensation{};
 
 	uORB::PublicationMulti<estimator_bias_s> _estimator_baro_bias_pub{ORB_ID(estimator_baro_bias)};
 	uORB::PublicationMulti<estimator_aid_source1d_s> _estimator_aid_src_baro_hgt_pub {ORB_ID(estimator_aid_src_baro_hgt)};

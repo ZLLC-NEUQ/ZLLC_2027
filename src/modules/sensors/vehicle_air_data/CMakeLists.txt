@@ -44,3 +44,5 @@ target_link_libraries(vehicle_air_data
 	PUBLIC
 		atmosphere
 )
+
+px4_add_unit_gtest(SRC BaroThrustCompensationTest.cpp)

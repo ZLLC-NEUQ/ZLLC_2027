@@ -1,0 +1,5 @@
+menuconfig DRIVERS_MTF02P
+	bool "MTF-02P MicoLink and MSPv2 optical flow and range"
+	default n
+	---help---
+		Receive raw MTF-02P sensor reports via UART.

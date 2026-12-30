@@ -110,7 +110,34 @@ void FlightModeManager::Run()
 		_vehicle_land_detected_sub.update();
 		_vehicle_status_sub.update();
 
+		const auto &status = _vehicle_status_sub.get();
+		const bool armed = status.arming_state == vehicle_status_s::ARMING_STATE_ARMED;
+		const bool altitude = status.nav_state == vehicle_status_s::NAVIGATION_STATE_ALTCTL;
+		const bool position = status.nav_state == vehicle_status_s::NAVIGATION_STATE_POSCTL;
+
+		if (!armed) {
+			_ak_takeoff_pending = altitude;
+
+		} else if (_ak_takeoff_pending) {
+			rc_channels_s radio{};
+			_ak_takeoff_pending = (altitude || position) && !status.failsafe && !status.failsafe_and_user_took_over
+					      && status.failsafe_defer_state == status.FAILSAFE_DEFER_STATE_DISABLED
+					      && _ak_radio_sub.copy(&radio) && !radio.signal_lost && hrt_elapsed_time(&radio.timestamp) < 150_ms;
+		}
+
+		const bool first_position = armed && position && _ak_takeoff_pending && status.takeoff_time
+					    && (_current_task.index == FlightTaskIndex::ManualAltitudeSmoothVel
+						|| _current_task.index == FlightTaskIndex::ManualAltitude);
+
+		if (armed && position) {
+			_ak_takeoff_pending = false;
+		}
+
 		start_flight_task();
+
+		if (first_position && _current_task.index == FlightTaskIndex::ManualVelocityXY && isAnyTaskActive()) {
+			static_cast<FlightTaskManualVelocityXY *>(_current_task.task)->beginFirstPosition();
+		}
 
 		if (_vehicle_command_sub.updated()) {
 			handleCommand();
@@ -217,13 +244,23 @@ void FlightModeManager::start_flight_task()
 			break;
 
 		case 4:
-		default:
-			if (_param_mpc_pos_mode.get() != 4) {
-				PX4_ERR("MPC_POS_MODE %" PRId32 " invalid, resetting", _param_mpc_pos_mode.get());
-				_param_mpc_pos_mode.set(4);
-				_param_mpc_pos_mode.commit();
+
+			// Limit the velocity-stick option to normal Position. Collision prevention
+			// modifies acceleration requests and must retain the standard task.
+			if (_vehicle_status_sub.get().nav_state == vehicle_status_s::NAVIGATION_STATE_POSCTL
+			    && _param_mpc_xy_vel_rc.get() && _param_cp_dist.get() <= 0.f) {
+				error = switchTask(FlightTaskIndex::ManualVelocityXY);
+
+			} else {
+				error = switchTask(FlightTaskIndex::ManualAcceleration);
 			}
 
+			break;
+
+		default:
+			PX4_ERR("MPC_POS_MODE %" PRId32 " invalid, resetting", _param_mpc_pos_mode.get());
+			_param_mpc_pos_mode.set(4);
+			_param_mpc_pos_mode.commit();
 			error = switchTask(FlightTaskIndex::ManualAcceleration);
 			break;
 		}
@@ -389,7 +426,11 @@ FlightTaskError FlightModeManager::switchTask(FlightTaskIndex new_task_index)
 	// Save current setpoints for the next FlightTask
 	trajectory_setpoint_s last_setpoint = FlightTask::empty_trajectory_setpoint;
 
-	if (isAnyTaskActive()) {
+	// A new mode must not inherit companion goals after its authority ends.
+	const bool leaving_ak = _current_task.index == FlightTaskIndex::ManualVelocityXY && isAnyTaskActive()
+				&& static_cast<FlightTaskManualVelocityXY *>(_current_task.task)->akActive();
+
+	if (isAnyTaskActive() && !leaving_ak) {
 		last_setpoint = _current_task.task->getTrajectorySetpoint();
 	}
 

@@ -738,6 +738,16 @@ transition_result_t Commander::arm(arm_disarm_reason_t calling_reason, bool run_
 	_vehicle_status.arming_state = vehicle_status_s::ARMING_STATE_ARMED;
 	_vehicle_status.latest_arming_reason = (uint8_t)calling_reason;
 
+#if defined(CONFIG_EKF2_OPTICAL_FLOW) && defined(CONFIG_EKF2_RANGE_FINDER)
+
+	if (run_preflight_checks && _param_com_of_tk_slot.get() > 0) {
+		_mode_requests_at_arm = _user_mode_intention.requestCount();
+		_flow_takeoff.onArm(_param_com_of_tk_slot.get(), _vehicle_status, _vehicle_land_detected,
+				    _flow_takeoff.ownsSelection(_mode_requests_at_arm));
+	}
+
+#endif
+
 	mavlink_log_info(&_mavlink_log_pub, "Armed by %s\t", arm_disarm_reason_str(calling_reason));
 	events::send<events::px4::enums::arm_disarm_reason_t>(events::ID("commander_armed_by"), events::Log::Info,
 			"Armed by {1}", calling_reason);
@@ -752,6 +762,11 @@ transition_result_t Commander::disarm(arm_disarm_reason_t calling_reason, bool f
 	if (!isArmed()) {
 		return TRANSITION_NOT_CHANGED;
 	}
+
+#if defined(CONFIG_EKF2_OPTICAL_FLOW) && defined(CONFIG_EKF2_RANGE_FINDER)
+	// A disarm request cancels the pending switch even if disarming in the air is denied.
+	_flow_takeoff.cancel();
+#endif
 
 	if (!forced) {
 		const bool landed = (_vehicle_land_detected.landed || _vehicle_land_detected.maybe_landed
@@ -1913,6 +1928,13 @@ void Commander::executeActionRequest(const action_request_s &action_request)
 
 		if (!_user_mode_intention.change(action_request.mode, ModeChangeSource::User, false)) {
 			printRejectMode(action_request.mode);
+#if defined(CONFIG_EKF2_OPTICAL_FLOW) && defined(CONFIG_EKF2_RANGE_FINDER)
+
+		} else if (action_request.source == action_request_s::SOURCE_RC_MODE_SLOT
+			   && action_request.mode == vehicle_status_s::NAVIGATION_STATE_POSCTL
+			   && _user_mode_intention.get() == vehicle_status_s::NAVIGATION_STATE_POSCTL) {
+			_flow_takeoff.rememberPositionSlot(_user_mode_intention.requestCount());
+#endif
 		}
 
 		break;
@@ -2053,6 +2075,27 @@ void Commander::run()
 
 		const hrt_abstime now = hrt_absolute_time();
 
+#if defined(CONFIG_EKF2_OPTICAL_FLOW) && defined(CONFIG_EKF2_RANGE_FINDER)
+
+		// Select the actual ground mode before the normal mode-specific checks run.
+		if (!isArmed() && _flow_takeoff.ownsSelection(_user_mode_intention.requestCount())) {
+			constexpr uint8_t position = vehicle_status_s::NAVIGATION_STATE_POSCTL;
+			constexpr uint8_t altitude = vehicle_status_s::NAVIGATION_STATE_ALTCTL;
+			const bool allowed = (!_arm_on_boot_requested || _arm_on_boot_done)
+					     && _vehicle_status.executor_in_charge == ModeExecutors::AUTOPILOT_EXECUTOR_ID
+					     && _mode_management.getNavStateReplacementIfValid(altitude, false) == altitude
+					     && _mode_management.getNavStateReplacementIfValid(position, false) == position;
+
+			if (_flow_takeoff.prepareGroundMode(_param_com_of_tk_slot.get(), _vehicle_status, _vehicle_land_detected,
+							    _user_mode_intention, allowed)) {
+				mavlink_log_info(&_mavlink_log_pub, "Position switch: Altitude until optical flow ready\t");
+				events::send(events::ID("commander_flow_takeoff_altitude"), events::Log::Info,
+					     "Position switch: Altitude until optical flow ready");
+			}
+		}
+
+#endif
+
 		const bool nav_state_or_failsafe_changed = handleModeIntentionAndFailsafe();
 
 		// Run arming checks @ 10Hz
@@ -2131,6 +2174,15 @@ void Commander::run()
 		if (!actuator_armed_prev.termination && _actuator_armed.termination && isArmed()) {
 			send_parachute_command();
 		}
+
+#if defined(CONFIG_EKF2_OPTICAL_FLOW) && defined(CONFIG_EKF2_RANGE_FINDER)
+
+		// Give the pilot, commands, mode executors and failsafes priority in this cycle.
+		if (_flow_takeoff.active()) {
+			updateOpticalFlowTakeoff();
+		}
+
+#endif
 
 		// publish states (armed, control_mode, vehicle_status) at 2 Hz or immediately when changed
 		if ((now >= _vehicle_status.timestamp + 500_ms) || _status_changed || nav_state_or_failsafe_changed
@@ -2506,6 +2558,32 @@ void Commander::handleAutoDisarm()
 	}
 }
 
+bool Commander::checkPackVoltageLand()
+{
+	const float threshold = _param_com_vbat_land.get();
+	battery_status_s pack{};
+
+	if (isArmed() && threshold > 0.f && !_pack_voltage_land.triggered()) {
+		for (auto &sub : _pack_subs) {
+			if (sub.copy(&pack) && pack.id == 1 && pack.source == pack.SOURCE_POWER_MODULE) {
+				break;
+			}
+		}
+	}
+
+	const bool airborne = _vehicle_status.takeoff_time != 0 && !_vehicle_land_detected.landed;
+	const bool was_triggered = _pack_voltage_land.triggered();
+	const bool triggered = _pack_voltage_land.update(hrt_absolute_time(), isArmed(), airborne, threshold, pack);
+
+	if (triggered && !was_triggered) {
+		mavlink_log_critical(&_mavlink_log_pub, "BAT1 below %.2f V for over 1 s, landing\t", (double)threshold);
+		events::send<float>(events::ID("commander_pack_voltage_land"), events::Log::Critical,
+				    "BAT1 below {1:.2} V for over 1 s, landing", threshold);
+	}
+
+	return triggered;
+}
+
 bool Commander::handleModeIntentionAndFailsafe()
 {
 	const uint8_t prev_nav_state = _vehicle_status.nav_state;
@@ -2514,6 +2592,7 @@ bool Commander::handleModeIntentionAndFailsafe()
 
 	FailsafeBase::State state{};
 	state.armed = isArmed();
+	state.pack_voltage_land = checkPackVoltageLand();
 	state.vtol_in_transition_mode = _vehicle_status.in_transition_mode;
 	state.mission_finished = _mission_result_sub.get().finished;
 	state.user_intended_mode = _user_mode_intention.get();
@@ -3155,6 +3234,58 @@ void Commander::manualControlCheck()
 		}
 	}
 }
+
+#if defined(CONFIG_EKF2_OPTICAL_FLOW) && defined(CONFIG_EKF2_RANGE_FINDER)
+void Commander::updateOpticalFlowTakeoff()
+{
+	constexpr uint8_t position = vehicle_status_s::NAVIGATION_STATE_POSCTL;
+
+	OpticalFlowTakeoff::Result result{OpticalFlowTakeoff::Result::Cancelled};
+
+	if (_user_mode_intention.requestCount() != _mode_requests_at_arm
+	    || _user_mode_intention.get() != vehicle_status_s::NAVIGATION_STATE_ALTCTL
+	    || _param_com_of_tk_slot.get() != _flow_takeoff.slot()
+	    || _actuator_armed.kill || _actuator_armed.lockdown || _actuator_armed.termination
+	    || _vehicle_status.executor_in_charge != ModeExecutors::AUTOPILOT_EXECUTOR_ID
+	    || _failsafe.selectedAction() != FailsafeBase::Action::None) {
+		_flow_takeoff.cancel();
+
+	} else {
+		const bool allowed = _health_and_arming_checks.canRun(position)
+				     && _mode_management.getNavStateReplacementIfValid(position, false) == position;
+		result = _flow_takeoff.update(_vehicle_status, _vehicle_land_detected, _failsafe_flags, allowed,
+					      _param_sens_imu_mode.get() == 0);
+	}
+
+	if (result == OpticalFlowTakeoff::Result::RequestPosition) {
+		// No forced transition, fallback or retry. The normal failsafe loop applies the new intention.
+		if (!_action_request_sub.updated() && !_vehicle_command_sub.updated()
+		    && !_vehicle_command_mode_executor_sub.updated()
+		    && _user_mode_intention.change(position, ModeChangeSource::OpticalFlowTakeoff)) {
+			if (_flow_takeoff.ownsSelection(_mode_requests_at_arm)) {
+				_flow_takeoff.rememberPositionSlot(_user_mode_intention.requestCount());
+			}
+
+			mavlink_log_info(&_mavlink_log_pub, "Optical flow ready: Position requested\t");
+			events::send(events::ID("commander_flow_takeoff_position"), events::Log::Info,
+				     "Optical flow ready: Position requested");
+
+		} else {
+			printRejectMode(position);
+		}
+
+	} else if (result == OpticalFlowTakeoff::Result::Cancelled) {
+		mavlink_log_info(&_mavlink_log_pub, "Automatic Position switch cancelled\t");
+		events::send(events::ID("commander_flow_takeoff_cancel"), events::Log::Info,
+			     "Automatic Position switch cancelled");
+
+	} else if (result == OpticalFlowTakeoff::Result::TimedOut) {
+		mavlink_log_info(&_mavlink_log_pub, "Optical flow takeoff timed out: remaining in Altitude\t");
+		events::send(events::ID("commander_flow_takeoff_timeout"), events::Log::Info,
+			     "Optical flow takeoff timed out: remaining in Altitude");
+	}
+}
+#endif
 
 void Commander::manualControlLossModeSwitch()
 {

@@ -54,6 +54,7 @@ VehicleAirData::VehicleAirData() :
 	ScheduledWorkItem(MODULE_NAME, px4::wq_configurations::nav_and_controllers)
 {
 	_vehicle_air_data_pub.advertise();
+	_baro_thrust_pub.advertise();
 
 	_voter.set_timeout(SENSOR_TIMEOUT);
 }
@@ -136,6 +137,101 @@ bool VehicleAirData::ParametersUpdate(bool force)
 	return false;
 }
 
+void VehicleAirData::UpdateBaroThrustInputs()
+{
+	const auto requested_mode = static_cast<BaroThrustMode>(_param_sens_baro_tc.get());
+
+	if (requested_mode == BaroThrustMode::Off && _baro_thrust_mode == BaroThrustMode::Off) {
+		return;
+	}
+
+	// Commander sends armed state on change and periodically at 2 Hz.
+	static constexpr uint64_t armed_timeout = 1_s;
+	actuator_armed_s armed{};
+
+	if (!_actuator_armed_sub.copy(&armed) || armed.timestamp == 0
+	    || hrt_elapsed_time(&armed.timestamp) > armed_timeout) {
+		_baro_thrust_compensation.reset();
+		return;
+	}
+
+	if (!armed.armed) {
+		// Do not introduce a pressure step by changing calibration in flight.
+		_baro_thrust_mode = (requested_mode == BaroThrustMode::Shadow || requested_mode == BaroThrustMode::Apply)
+				    ? requested_mode : BaroThrustMode::Off;
+		_baro_thrust_coefficient_pa = _param_sens_baro_tc_k.get();
+		_baro_thrust_limit_pa = _param_sens_baro_tc_max.get();
+		const int32_t motor_count = _param_sens_baro_tc_n.get();
+		_baro_thrust_motor_count = motor_count >= 1 && motor_count <= static_cast<int32_t>(BaroThrustCompensation::max_motor_count)
+					   ? static_cast<unsigned>(motor_count) : 0;
+		_baro_thrust_device_id = _selected_sensor_sub_index >= 0 ? _calibration[_selected_sensor_sub_index].device_id() : 0;
+		const float tau_s = _param_sens_baro_tc_tau.get();
+		_baro_thrust_tau_us = PX4_ISFINITE(tau_s) ? static_cast<uint64_t>(math::constrain(tau_s, 0.f, 2.f) * 1_s) : 0;
+	}
+
+	if (_baro_thrust_mode == BaroThrustMode::Off || !armed.armed || armed.kill || armed.lockdown
+	    || armed.termination || armed.in_esc_calibration_mode) {
+		_baro_thrust_compensation.reset();
+		return;
+	}
+
+	static_assert(BaroThrustCompensation::max_motor_count <= actuator_motors_s::NUM_CONTROLS,
+		      "Barometer compensation motor count exceeds actuator_motors capacity");
+
+	actuator_motors_s motors{};
+
+	if (_actuator_motors_sub.update(&motors)) {
+		// A signed reverse command has a different pressure response from the forward calibration.
+		const uint16_t motor_mask = (1u << _baro_thrust_motor_count) - 1u;
+
+		if ((motors.reversible_flags & motor_mask) != 0) {
+			_baro_thrust_compensation.reset();
+			return;
+		}
+
+		_baro_thrust_compensation.update(motors.timestamp,
+						 BaroThrustCompensation::motorSignal(motors.control, _baro_thrust_motor_count),
+						 _baro_thrust_coefficient_pa, _baro_thrust_limit_pa, _baro_thrust_tau_us);
+	}
+}
+
+void VehicleAirData::PublishBaroThrustCompensation(const vehicle_air_data_s &air_data, float sea_level_pressure_pa)
+{
+	if (_baro_thrust_mode == BaroThrustMode::Off) {
+		return;
+	}
+
+	baro_thrust_compensation_s correction{};
+	correction.timestamp = air_data.timestamp;
+	correction.timestamp_sample = air_data.timestamp_sample;
+	correction.baro_device_id = air_data.baro_device_id;
+	correction.corrected_pressure_pa = air_data.baro_pressure_pa;
+	correction.corrected_altitude_m = air_data.baro_alt_meter;
+
+	BaroThrustCompensation::Sample estimate{};
+
+	if (_baro_thrust_device_id != 0 && air_data.baro_device_id == _baro_thrust_device_id
+	    && _baro_thrust_compensation.estimateAt(air_data.timestamp_sample, estimate)) {
+		const float pressure_pa = air_data.baro_pressure_pa - estimate.pressure_bias_pa;
+
+		if (PX4_ISFINITE(pressure_pa) && pressure_pa > 0.f && PX4_ISFINITE(air_data.baro_alt_meter)) {
+			const float altitude = fabsf(estimate.pressure_bias_pa) < FLT_EPSILON ? air_data.baro_alt_meter :
+					       getAltitudeFromPressure(pressure_pa, sea_level_pressure_pa);
+
+			if (PX4_ISFINITE(altitude)) {
+				correction.motor_signal = estimate.motor_signal;
+				correction.pressure_bias_pa = estimate.pressure_bias_pa;
+				correction.corrected_pressure_pa = pressure_pa;
+				correction.corrected_altitude_m = altitude;
+				correction.valid = true;
+				correction.applied = _baro_thrust_mode == BaroThrustMode::Apply;
+			}
+		}
+	}
+
+	_baro_thrust_pub.publish(correction);
+}
+
 void VehicleAirData::Run()
 {
 	perf_begin(_cycle_perf);
@@ -143,6 +239,7 @@ void VehicleAirData::Run()
 	const hrt_abstime time_now_us = hrt_absolute_time();
 
 	const bool parameter_update = ParametersUpdate();
+	UpdateBaroThrustInputs();
 
 	estimator_status_flags_s estimator_status_flags;
 	const bool estimator_status_flags_updated = _estimator_status_flags_sub.update(&estimator_status_flags);
@@ -316,6 +413,7 @@ void VehicleAirData::Run()
 						out.calibration_count = _calibration[instance].calibration_count();
 						out.timestamp = hrt_absolute_time();
 
+						PublishBaroThrustCompensation(out, pressure_sealevel_pa);
 						_vehicle_air_data_pub.publish(out);
 					}
 

@@ -123,6 +123,7 @@ public:
 		uint8_t user_intended_mode{0};
 		uint8_t vehicle_type;
 		bool vtol_in_transition_mode{false};
+		bool pack_voltage_land{false};
 		bool mission_finished{false};
 	};
 

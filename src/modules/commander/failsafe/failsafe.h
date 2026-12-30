@@ -200,6 +200,8 @@ private:
 	const int _caller_id_mission_control_lost{genCallerId()};
 	bool _last_state_mission_control_lost{false};
 
+	const int _caller_id_pack_voltage{genCallerId()};
+	bool _last_pack_voltage_land{false};
 	const int _caller_id_battery_warning_low{genCallerId()}; ///< battery warning caller ID's: use different ID's as they have different actions
 	bool _last_state_battery_warning_low{false};
 	const int _caller_id_battery_warning_critical{genCallerId()};

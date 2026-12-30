@@ -661,6 +661,12 @@ void Failsafe::checkStateAndMode(const hrt_abstime &time_us, const State &state,
 
 	CHECK_FAILSAFE(status_flags, geofence_breached, fromGfActParam(_param_gf_action.get()).cannotBeDeferred());
 
+	// Independent of COM_LOW_BAT_ACT and its hold delay. Commander latches until disarm.
+	_last_pack_voltage_land = checkFailsafe(_caller_id_pack_voltage, _last_pack_voltage_land,
+						state.armed && state.pack_voltage_land,
+						ActionOptions(Action::Land).causedBy(Cause::BatteryEmergency)
+						.allowUserTakeover(UserTakeoverAllowed::Never).cannotBeDeferred());
+
 	// Battery flight time remaining failsafe
 	CHECK_FAILSAFE(status_flags, battery_low_remaining_time,
 		       ActionOptions(fromRemainingFlightTimeLowActParam(_param_com_fltt_low_act.get())));

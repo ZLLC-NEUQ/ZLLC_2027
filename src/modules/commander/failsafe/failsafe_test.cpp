@@ -37,6 +37,7 @@
 #include "failsafe_action_modes.h"
 #include <uORB/topics/vehicle_status.h>
 #include "../ModeUtil/mode_requirements.hpp"
+#include "../PackVoltageLand.hpp"
 
 // to run: make tests TESTFILTER=failsafe_test
 
@@ -935,4 +936,100 @@ TEST_F(FailsafeTest, NoNotificationForDisabledFailsafe)
 
 	EXPECT_EQ(failsafe.selectedAction(), FailsafeBase::Action::None);
 	EXPECT_EQ(notifications, notifications_before);
+}
+
+TEST_F(FailsafeTest, PackVoltageDurationAndLatch)
+{
+	PackVoltageLand guard;
+	battery_status_s pack{};
+	pack.connected = true;
+	pack.id = 1;
+	pack.source = pack.SOURCE_POWER_MODULE;
+	pack.voltage_v = 8.89f;
+	hrt_abstime now = 2_s;
+
+	auto sample = [&](hrt_abstime dt) {
+		now += dt;
+		pack.timestamp = now;
+		return guard.update(now, true, true, 8.9f, pack);
+	};
+
+	for (int i = 0; i <= 10; ++i) {
+		EXPECT_FALSE(sample(100_ms));
+	}
+
+	EXPECT_FALSE(guard.update(now + 1, true, true, 8.9f, pack));
+	pack.voltage_v = 8.9f;
+	EXPECT_FALSE(sample(10_ms));
+	pack.voltage_v = 8.89f;
+	EXPECT_FALSE(sample(100_ms));
+	EXPECT_FALSE(sample(251_ms));
+
+	for (int i = 0; i < 10; ++i) {
+		EXPECT_FALSE(sample(100_ms));
+	}
+
+	ASSERT_TRUE(sample(1));
+	pack.voltage_v = 12.f;
+	EXPECT_TRUE(sample(100_ms));
+	EXPECT_TRUE(guard.update(now + 2_s, true, false, 0.f, {}));
+	EXPECT_FALSE(guard.update(now + 2_s, false, false, 8.9f, {}));
+	EXPECT_FALSE(sample(3_s));
+}
+
+TEST_F(FailsafeTest, PackVoltageRejectsInvalidInput)
+{
+	auto check = [](uint8_t id, uint8_t source, bool connected, float voltage, hrt_abstime age,
+	bool armed, bool airborne, float threshold) {
+		PackVoltageLand guard;
+		battery_status_s pack{};
+		pack.id = id;
+		pack.source = source;
+		pack.connected = connected;
+		pack.voltage_v = voltage;
+
+		for (hrt_abstime now = 2_s; now < 4_s; now += 100_ms) {
+			pack.timestamp = now - age;
+			EXPECT_FALSE(guard.update(now, armed, airborne, threshold, pack));
+		}
+	};
+
+	constexpr auto module = battery_status_s::SOURCE_POWER_MODULE;
+	check(2, module, true, 8.f, 0, true, true, 8.9f);
+	check(1, 255, true, 8.f, 0, true, true, 8.9f);
+	check(1, module, false, 8.f, 0, true, true, 8.9f);
+	check(1, module, true, NAN, 0, true, true, 8.9f);
+	check(1, module, true, 0.f, 0, true, true, 8.9f);
+	check(1, module, true, 8.f, 251_ms, true, true, 8.9f);
+	check(1, module, true, 8.f, 0, false, true, 8.9f);
+	check(1, module, true, 8.f, 0, true, false, 8.9f);
+	check(1, module, true, 8.f, 0, true, true, 0.f);
+}
+
+TEST_F(FailsafeTest, PackVoltageForcesImmediateLanding)
+{
+	Failsafe failsafe(nullptr);
+	failsafe_flags_s flags{};
+	mode_util::getModeRequirements(vehicle_status_s::VEHICLE_TYPE_ROTARY_WING, flags);
+	FailsafeBase::State state{};
+	state.user_intended_mode = vehicle_status_s::NAVIGATION_STATE_POSCTL;
+	state.vehicle_type = vehicle_status_s::VEHICLE_TYPE_ROTARY_WING;
+	failsafe.update(5_s, state, false, false, flags);
+	state.armed = true;
+	failsafe.update(6_s, state, false, false, flags);
+	ASSERT_TRUE(failsafe.deferFailsafes(true, -1));
+	state.pack_voltage_land = true;
+	failsafe.update(7_s, state, false, false, flags);
+	EXPECT_EQ(failsafe.selectedAction(), FailsafeBase::Action::Land);
+	state.user_intended_mode = vehicle_status_s::NAVIGATION_STATE_ALTCTL;
+	failsafe.update(8_s, state, true, true, flags);
+	EXPECT_EQ(failsafe.selectedAction(), FailsafeBase::Action::Land);
+	flags.local_position_invalid_relaxed = true;
+	flags.local_position_invalid = true;
+	failsafe.update(9_s, state, false, false, flags);
+	EXPECT_EQ(failsafe.selectedAction(), FailsafeBase::Action::Descend);
+	state.armed = false;
+	state.pack_voltage_land = false;
+	failsafe.update(10_s, state, false, false, flags);
+	EXPECT_EQ(failsafe.selectedAction(), FailsafeBase::Action::None);
 }

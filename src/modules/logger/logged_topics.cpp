@@ -137,6 +137,7 @@ void LoggedTopics::add_default_topics()
 	add_topic("transponder_report");
 	add_topic("vehicle_acceleration", 50);
 	add_topic("vehicle_air_data", 200);
+	add_optional_topic("baro_thrust_compensation", 200);
 	add_topic("vehicle_angular_velocity", 20);
 	add_topic("vehicle_attitude", 50);
 	add_topic("vehicle_attitude_setpoint", 50);
@@ -238,6 +239,13 @@ void LoggedTopics::add_default_topics()
 	add_topic_multi("battery_status", 200, 3);
 	add_topic_multi("differential_pressure", 1000, 2);
 	add_topic_multi("distance_sensor", 1000, 2);
+#if defined(CONFIG_DRIVERS_UART_AK)
+	add_topic("ak_motion_target", 50);
+	add_topic("ak_control_status");
+#endif
+#if defined(CONFIG_DRIVERS_MTF02P)
+	add_topic("mtf02p", 100); // Separate UART reports from accepted EKF inputs.
+#endif
 	add_optional_topic_multi("sensor_accel", 1000, 4);
 	add_topic_multi("sensor_baro", 1000, 4);
 	add_topic_multi("sensor_gps", 1000, 2);
@@ -354,6 +362,7 @@ void LoggedTopics::add_estimator_replay_topics()
 	add_topic("sensor_combined");
 	add_topic("sensor_selection");
 	add_topic("vehicle_air_data");
+	add_topic("baro_thrust_compensation");
 	add_topic("vehicle_gps_position");
 	add_topic("vehicle_land_detected");
 	add_topic("vehicle_magnetometer");

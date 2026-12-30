@@ -2,6 +2,44 @@ module_name: commander
 parameters:
 - group: Commander
   definitions:
+    COM_VBAT_LAND:
+      description:
+        short: Force landing below BAT1 pack voltage
+        long: |-
+          Total voltage measured by the primary power module in flight.
+          More than one continuous second below the limit latches a landing
+          until disarm. No additional hold delay or pilot takeover.
+          Zero disables this independent protection. Match the battery pack
+          and keep the normal remaining-capacity warnings enabled.
+      type: float
+      unit: V
+      min: 0
+      max: 100
+      decimal: 2
+      default: 0.0
+    COM_OF_TK_SLOT:
+      description:
+        short: Flight mode slot for optical flow takeoff
+        long: |-
+          Select a multicopter RC flight mode slot assigned to Position or Altitude.
+          A Position slot selected on the ground uses Altitude for manual takeoff.
+          Within ten seconds of liftoff, request Position once after one second of
+          centered sticks, low speed, valid local position and fresh optical flow and
+          range fusion above 0.10 m. Requires EKF2_LOG_VERBOSE. The switch stays in place.
+          A mode request or RC loss cancels the transition. Keep a separate manual fallback.
+          This option never arms the vehicle or commands a climb.
+      type: enum
+      values:
+        0: Disabled
+        1: Flight mode slot 1
+        2: Flight mode slot 2
+        3: Flight mode slot 3
+        4: Flight mode slot 4
+        5: Flight mode slot 5
+        6: Flight mode slot 6
+      default: 0
+      min: 0
+      max: 6
     COM_DL_LOSS_T:
       description:
         short: GCS connection loss time threshold

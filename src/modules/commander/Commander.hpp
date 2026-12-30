@@ -40,6 +40,8 @@
 #include "HomePosition.hpp"
 #include "ModeManagement.hpp"
 #include "MulticopterThrowLaunch/MulticopterThrowLaunch.hpp"
+#include "PackVoltageLand.hpp"
+#include "OpticalFlowTakeoff.hpp"
 #include "Safety.hpp"
 #include "UserModeIntention.hpp"
 #include "worker_thread.hpp"
@@ -136,6 +138,9 @@ private:
 
 	transition_result_t disarm(arm_disarm_reason_t calling_reason, bool forced = false);
 
+	bool checkPackVoltageLand();
+	PackVoltageLand _pack_voltage_land{};
+	uORB::SubscriptionMultiArray<battery_status_s, battery_status_s::MAX_INSTANCES> _pack_subs{ORB_ID::battery_status};
 	void battery_status_check();
 
 	void control_status_leds(bool changed, const uint8_t battery_warning);
@@ -146,6 +151,12 @@ private:
 	void dataLinkCheck();
 
 	void manualControlCheck();
+
+#if defined(CONFIG_EKF2_OPTICAL_FLOW) && defined(CONFIG_EKF2_RANGE_FINDER)
+	void updateOpticalFlowTakeoff();
+	OpticalFlowTakeoff _flow_takeoff{};
+	uint32_t _mode_requests_at_arm{};
+#endif
 
 	/**
 	 * When NAV_RCL_ACT is set to "Hold mode (no failsafe)", switch from an active manual flight mode to Hold
@@ -350,6 +361,11 @@ private:
 		(ParamFloat<px4::params::COM_CPU_MAX>)      _param_com_cpu_max,
 		(ParamBool<px4::params::COM_ARM_ON_BOOT>)   _param_com_arm_on_boot,
 		(ParamInt<px4::params::COM_FLTMODE_BOOT>)   _param_com_fltmode_boot,
+#if defined(CONFIG_EKF2_OPTICAL_FLOW) && defined(CONFIG_EKF2_RANGE_FINDER)
+		(ParamFloat<px4::params::COM_VBAT_LAND>) _param_com_vbat_land,
+		(ParamInt<px4::params::COM_OF_TK_SLOT>)    _param_com_of_tk_slot,
+		(ParamInt<px4::params::SENS_IMU_MODE>)     _param_sens_imu_mode,
+#endif
 		(ParamInt<px4::params::NAV_RCL_ACT>)        _param_nav_rcl_act
 	)
 };

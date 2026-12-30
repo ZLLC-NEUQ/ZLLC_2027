@@ -65,6 +65,7 @@ protected:
 	virtual void _scaleSticks(); /**< scales sticks to velocity in z */
 	bool _checkTakeoff() override;
 	void _updateConstraintsFromEstimator();
+	void _respectGroundSlowdown();
 
 	/**
 	 *  Check and sets for position lock.
@@ -115,12 +116,6 @@ private:
 	void _respectMinAltitude();
 
 	void _respectMaxAltitude();
-
-	/**
-	 * Sets downwards velocity constraint based on the distance to ground.
-	 * To ensure a slowdown to land speed before hitting the ground.
-	 */
-	void _respectGroundSlowdown();
 
 	void setGearAccordingToSwitch();
 

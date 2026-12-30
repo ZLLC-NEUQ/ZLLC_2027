@@ -34,4 +34,8 @@
 px4_add_library(Sticks
 	Sticks.cpp
 )
+# The constructor embeds MAN_DEADZONE's generated index. Track renumbering
+# even when an incremental build loses the compiler's dependency file.
+set_property(SOURCE Sticks.cpp APPEND PROPERTY OBJECT_DEPENDS
+	"${PX4_BINARY_DIR}/src/lib/parameters/px4_parameters.hpp")
 target_include_directories(Sticks PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

@@ -44,6 +44,8 @@ UserModeIntention::UserModeIntention(const vehicle_status_s &vehicle_status,
 bool UserModeIntention::change(uint8_t user_intended_nav_state, ModeChangeSource source, bool allow_fallback,
 			       bool force)
 {
+	++_request_count;
+
 	if (_handler) {
 		// If a replacement mode is selected, select the internal one instead. The replacement will be selected after.
 		user_intended_nav_state = _handler->getReplacedModeIfAny(user_intended_nav_state);
@@ -70,12 +72,15 @@ bool UserModeIntention::change(uint8_t user_intended_nav_state, ModeChangeSource
 	allow_change &= _vehicle_status.nav_state != vehicle_status_s::NAVIGATION_STATE_TERMINATION;
 
 	if (allow_change) {
-		_had_mode_change = true;
+		// Never report an automatic transition as a pilot request to take over a failsafe.
+		const bool temporary = source == ModeChangeSource::OpticalFlowTakeoff;
+		_had_mode_change |= !temporary;
 		_user_intented_nav_state = user_intended_nav_state;
 
 		// Special case termination state: even though this mode prevents arming,
 		// still don't switch out of it after disarm and thus store it in _nav_state_after_disarming.
-		if ((!_health_and_arming_checks.modePreventsArming(user_intended_nav_state)
+		// Temporary ground and in-flight changes preserve the original RC selection for disarm.
+		if ((!temporary && !_health_and_arming_checks.modePreventsArming(user_intended_nav_state)
 		     && !isTakeOffIntended(user_intended_nav_state))
 		    || user_intended_nav_state == vehicle_status_s::NAVIGATION_STATE_TERMINATION) {
 			_nav_state_after_disarming = user_intended_nav_state;

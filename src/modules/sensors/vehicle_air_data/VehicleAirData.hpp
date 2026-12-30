@@ -33,6 +33,7 @@
 
 #pragma once
 
+#include "BaroThrustCompensation.hpp"
 #include "data_validator/DataValidatorGroup.hpp"
 
 #include <lib/sensor_calibration/Barometer.hpp>
@@ -50,6 +51,9 @@
 #include <uORB/Subscription.hpp>
 #include <uORB/SubscriptionMultiArray.hpp>
 #include <uORB/SubscriptionCallback.hpp>
+#include <uORB/topics/actuator_armed.h>
+#include <uORB/topics/actuator_motors.h>
+#include <uORB/topics/baro_thrust_compensation.h>
 #include <uORB/topics/differential_pressure.h>
 #include <uORB/topics/parameter_update.h>
 #include <uORB/topics/sensor_baro.h>
@@ -81,7 +85,15 @@ private:
 		AIRSPEED = 2,
 	};
 
+	enum class BaroThrustMode : int32_t {
+		Off = 0,
+		Shadow = 1,
+		Apply = 2
+	};
+
 	void Run() override;
+	void UpdateBaroThrustInputs();
+	void PublishBaroThrustCompensation(const vehicle_air_data_s &air_data, float sea_level_pressure_pa);
 
 	float AirTemperatureUpdate(const float temperature_baro, TemperatureSource &source, const hrt_abstime time_now_us);
 	void CheckFailover(const hrt_abstime &time_now_us);
@@ -95,6 +107,17 @@ private:
 	uORB::Publication<sensors_status_s> _sensors_status_baro_pub{ORB_ID(sensors_status_baro)};
 
 	uORB::Publication<vehicle_air_data_s> _vehicle_air_data_pub{ORB_ID(vehicle_air_data)};
+	uORB::Publication<baro_thrust_compensation_s> _baro_thrust_pub{ORB_ID(baro_thrust_compensation)};
+	uORB::Subscription _actuator_armed_sub{ORB_ID(actuator_armed)};
+	uORB::Subscription _actuator_motors_sub{ORB_ID(actuator_motors)};
+
+	BaroThrustCompensation _baro_thrust_compensation;
+	BaroThrustMode _baro_thrust_mode{BaroThrustMode::Off};
+	float _baro_thrust_coefficient_pa{0.f};
+	float _baro_thrust_limit_pa{0.f};
+	uint64_t _baro_thrust_tau_us{0};
+	unsigned _baro_thrust_motor_count{0};
+	uint32_t _baro_thrust_device_id{0};
 
 	uORB::SubscriptionInterval _parameter_update_sub{ORB_ID(parameter_update), 1_s};
 
@@ -148,7 +171,12 @@ private:
 	DEFINE_PARAMETERS(
 		(ParamFloat<px4::params::SENS_BARO_QNH>) _param_sens_baro_qnh,
 		(ParamFloat<px4::params::SENS_BARO_RATE>) _param_sens_baro_rate,
-		(ParamBool<px4::params::SENS_BAR_AUTOCAL>) _param_sens_baro_autocal
+		(ParamBool<px4::params::SENS_BAR_AUTOCAL>) _param_sens_baro_autocal,
+		(ParamInt<px4::params::SENS_BARO_TC>) _param_sens_baro_tc,
+		(ParamFloat<px4::params::SENS_BARO_TC_K>) _param_sens_baro_tc_k,
+		(ParamFloat<px4::params::SENS_BARO_TC_MAX>) _param_sens_baro_tc_max,
+		(ParamFloat<px4::params::SENS_BARO_TC_TAU>) _param_sens_baro_tc_tau,
+		(ParamInt<px4::params::SENS_BARO_TC_N>) _param_sens_baro_tc_n
 	)
 };
 }; // namespace sensors

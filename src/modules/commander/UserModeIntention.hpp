@@ -39,6 +39,7 @@
 enum class ModeChangeSource {
 	User,           ///< RC or MAVLink
 	ModeExecutor,
+	OpticalFlowTakeoff, ///< Temporary optical flow takeoff transition, not a pilot override
 };
 
 class ModeChangeHandler
@@ -99,6 +100,9 @@ public:
 	 */
 	void onDisarm();
 
+	// Count rejected requests too so a pilot attempt cancels a pending automatic transition.
+	uint32_t requestCount() const { return _request_count; }
+
 	bool getHadModeChangeAndClear() { bool ret = _had_mode_change; _had_mode_change = false; return ret; }
 
 private:
@@ -112,5 +116,6 @@ private:
 	uint8_t _user_intented_nav_state{vehicle_status_s::NAVIGATION_STATE_POSCTL}; ///< Current user intended mode
 	uint8_t _nav_state_after_disarming{vehicle_status_s::NAVIGATION_STATE_POSCTL}; ///< Mode that is switched into after landing/disarming
 
+	uint32_t _request_count{};
 	bool _had_mode_change{false}; ///< true if there was a mode change call since the last getHadModeChangeAndClear()
 };
