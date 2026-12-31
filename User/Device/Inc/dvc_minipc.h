@@ -295,6 +295,9 @@ struct Struct_MiniPC_Tx_Data
     int16_t Target_Position_Y; // 云台手发点坐标y
     uint8_t Dart_Target;       // 飞镖随机固定靶信息
 
+    // 云台折叠状态反馈(导航组用): 0=未折叠/正常, 1=折叠中, 2=折叠到位, 3=折叠卡住(超时未到位)
+    uint8_t Gimbal_Fold_State;
+
     uint16_t crc16;
     
 } __attribute__((packed));
@@ -429,6 +432,7 @@ public:
     inline void Set_Gimbal_Now_Roll_Angle(float __Gimbal_Now_Roll_Angle);
     inline void Set_Gimbal_Now_Pitch_Angle(float __Gimbal_Now_Pitch_Angle);
     inline void Set_Gimbal_Now_Relative_Angle(float __Gimbal_Now_Relative_Angle);
+    inline void Set_Gimbal_Fold_State(uint8_t __Gimbal_Fold_State);
     inline void Set_Armor_Attacked_ID(uint8_t __Armor_Attacked_ID);
     inline void Set_Armor_Attacked_Ammo_Status(Enum_MiniPC_Data_Status __Armor_Attacked_Ammo_Status);
     inline void Set_Self_Color(Enum_MiniPC_Self_Color __Self_Color);
@@ -523,6 +527,7 @@ protected:
 	float Now_Angle_Roll = 0.0f;
     float Now_Angle_Pitch = 0.0f;
     float Now_Angle_Yaw = 0.0f;
+    uint8_t Gimbal_Fold_State = 0;   //云台折叠状态反馈(0未折叠/1折叠中/2到位/3卡住), 由交互层每周期写入
     float Now_Angle_Main_Yaw = 0.0f;
 
     float Now_Angle_Relative = 0.0f;                       //大Yaw电机的角度
@@ -750,6 +755,16 @@ void Class_MiniPC::Set_Gimbal_Now_Relative_Angle(float __Gimbal_Now_Relative_Ang
 inline void Class_MiniPC::Set_Gimbal_Now_Main_Yaw_Angle(float __Gimbal_Now_Main_Yaw_Angle)
 {
     Now_Angle_Main_Yaw = __Gimbal_Now_Main_Yaw_Angle;
+}
+
+/**
+ * @brief 设置云台折叠状态反馈(发给上位机导航组)
+ *
+ * @param __Gimbal_Fold_State 0=未折叠/正常, 1=折叠中, 2=折叠到位, 3=折叠卡住(超时未到位)
+ */
+inline void Class_MiniPC::Set_Gimbal_Fold_State(uint8_t __Gimbal_Fold_State)
+{
+    Gimbal_Fold_State = __Gimbal_Fold_State;
 }
 
 void Class_MiniPC::Set_Gimbal_Now_Yaw_Angle(float __Gimbal_Now_Yaw_Angle)

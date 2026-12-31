@@ -256,6 +256,24 @@ protected:
     void Data_Process();
 };
 
+/**
+ * @brief Specialized, 云台大Yaw轴电机类
+ *
+ */
+class Class_Gimbal_Main_Yaw_Motor_LK : public Class_LK_Motor
+{
+public:
+    float Get_Transform_Angle() const { return Transform_Angle; }
+    float Get_Transform_Omega() const { return Transform_Omega; }
+    void Set_Transform_Omega(float omega) { Transform_Omega = omega; }
+    void Set_Transform_Angle(float angle) { Transform_Angle = angle; }
+    void TIM_Process_PeriodElapsedCallback();
+
+private:
+    float Transform_Angle = 0.0f;
+    float Transform_Omega = 0.0f;
+};
+
 /* Exported variables --------------------------------------------------------*/
 
 /* Exported function declarations --------------------------------------------*/

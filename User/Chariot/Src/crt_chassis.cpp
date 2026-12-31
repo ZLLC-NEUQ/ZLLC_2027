@@ -173,7 +173,7 @@ void Class_Tricycle_Chassis::Speed_Resolution()
             }
             if (Omega_Max != 0)
             {
-                Math_Constrain(&Omega_Max, -Omega_Max, Omega_Max);
+                Math_Constrain(&Target_Omega, -Omega_Max, Omega_Max);
             }
 
             // 速度换算，正运动学分解
@@ -199,6 +199,16 @@ void Class_Tricycle_Chassis::Speed_Resolution()
             Motor_Wheel[2].Set_Target_Omega_Radian(-motor3_temp_rad * M3508_REDUCTION_RATIO);
             Motor_Wheel[3].Set_Target_Omega_Radian(motor4_temp_rad * M3508_REDUCTION_RATIO);
 
+            //原代码 Target_Wheel_Omega[4] 从未赋值(恒0), 使 Force_Speed_Resolution 里的
+            //"Wheel_Speed_Limit_Factor*(Target_Wheel_Omega[i]-Now_Omega)"退化成纯阻尼 -0.3*Now_Omega
+            //这里补上目标轮速: 输出轴 rad/s, 与 Get_Now_Omega_Radian() 同量纲, 符号与上面的下发目标一致
+            //实测补完后直行会偏45°: 这里的轮序/符号(w0=m2,w1=-m1,w2=-m3,w3=m4)与力矩分配用的
+            //Wheel_Azimuth 方位角模型在1、3号轮相反, 阻尼前馈会给1、3号轮反向力矩把车拽偏, 先注释回纯阻尼
+            // Target_Wheel_Omega[0] =  motor2_temp_linear_vel / WHEEL_RADIUS;
+            // Target_Wheel_Omega[1] = -motor1_temp_linear_vel / WHEEL_RADIUS;
+            // Target_Wheel_Omega[2] = -motor3_temp_linear_vel / WHEEL_RADIUS;
+            // Target_Wheel_Omega[3] =  motor4_temp_linear_vel / WHEEL_RADIUS;
+
             // for(int i=0;i<4;i++)
             // {
             //     Motor_Wheel[i].TIM_PID_PeriodElapsedCallback();
@@ -223,7 +233,7 @@ void Class_Tricycle_Chassis::Speed_Resolution()
             }
             if (Omega_Max != 0)
             {
-                Math_Constrain(&Omega_Max, -Omega_Max, Omega_Max);
+                Math_Constrain(&Target_Omega, -Omega_Max, Omega_Max);
             }
 
             // 速度换算，正运动学分解
@@ -242,6 +252,16 @@ void Class_Tricycle_Chassis::Speed_Resolution()
             Motor_Wheel[1].Set_Target_Omega_Radian(-motor1_temp_rad * M3508_REDUCTION_RATIO);
             Motor_Wheel[2].Set_Target_Omega_Radian(-motor3_temp_rad * M3508_REDUCTION_RATIO);
             Motor_Wheel[3].Set_Target_Omega_Radian(motor4_temp_rad * M3508_REDUCTION_RATIO);
+
+            //原代码 Target_Wheel_Omega[4] 从未赋值(恒0), 使 Force_Speed_Resolution 里的
+            //"Wheel_Speed_Limit_Factor*(Target_Wheel_Omega[i]-Now_Omega)"退化成纯阻尼 -0.3*Now_Omega
+            //这里补上目标轮速: 输出轴 rad/s, 与 Get_Now_Omega_Radian() 同量纲, 符号与上面的下发目标一致
+            //实测补完后直行会偏45°: 这里的轮序/符号(w0=m2,w1=-m1,w2=-m3,w3=m4)与力矩分配用的
+            //Wheel_Azimuth 方位角模型在1、3号轮相反, 阻尼前馈会给1、3号轮反向力矩把车拽偏, 先注释回纯阻尼
+            // Target_Wheel_Omega[0] =  motor2_temp_linear_vel / WHEEL_RADIUS;
+            // Target_Wheel_Omega[1] = -motor1_temp_linear_vel / WHEEL_RADIUS;
+            // Target_Wheel_Omega[2] = -motor3_temp_linear_vel / WHEEL_RADIUS;
+            // Target_Wheel_Omega[3] =  motor4_temp_linear_vel / WHEEL_RADIUS;
 
             // for(int i=0;i<4;i++)
             // {
@@ -275,14 +295,154 @@ void Class_Tricycle_Chassis::Chassis_Speed_Estimate()
     float Distance_Offset = 0.0f;
     float offset_angle = atan2f(H7_Offset_Y, H7_Offset_X);
 
-    tmp_Velocity_Vx = tmp_Velocity_Vy = tmp_Omega = 0.0f;
+    // 原实现(有问题, 保留作对照):
+    // 1) 四轮 45° 布局 Σcos²θ = Σsin²θ = 2, 最小二乘解应除以 2, 除以 4 只有真实速度的一半
+    // 2) 角速度项用 cosθ 求和, 而 cosθ = {+, -, -, +} 求和恒为 0, 该估计实际上永远为 0
+    // tmp_Velocity_Vx = tmp_Velocity_Vy = tmp_Omega = 0.0f;
+    // for (int i = 0; i < 4; i++)
+    // {
+    //     tmp_Velocity_Vx += (Motor_Wheel[i].Get_Now_Omega_Radian() * arm_cos_f32(Wheel_Azimuth[i]) * WHEEL_RADIUS) / 4.0f;
+    //     tmp_Velocity_Vy += (Motor_Wheel[i].Get_Now_Omega_Radian() * arm_sin_f32(Wheel_Azimuth[i]) * WHEEL_RADIUS) / 4.0f;
+    //     tmp_Omega += (Motor_Wheel[i].Get_Now_Omega_Radian() * arm_cos_f32(Wheel_Azimuth[i]) * WHEEL_RADIUS / CHASSIS_RADIUS) / 4.0f;
+    // }
+
+    // 修正后的最小二乘 + 四组回溯:
+    // 运动学模型与力矩分配同一套: v_i = Vx*cosθ_i + Vy*sinθ_i + w  (w 为旋转项, 与 ω*R 同量纲)
+    // 四个方程三个未知量: 每次去掉一个轮子、用其余三个解一组, 共四组;
+    // 取"对去掉那个轮子预测得最准"的一组作为一致解, 空转/悬空的轮子会被自动排除
     for (int i = 0; i < 4; i++)
     {
-        //底盘坐标系下的速度解算
-        tmp_Velocity_Vx += (Motor_Wheel[i].Get_Now_Omega_Radian() * arm_cos_f32(Wheel_Azimuth[i]) * WHEEL_RADIUS) / 4.0f;
-        tmp_Velocity_Vy += (Motor_Wheel[i].Get_Now_Omega_Radian() * arm_sin_f32(Wheel_Azimuth[i]) * WHEEL_RADIUS) / 4.0f;
-        tmp_Omega += (Motor_Wheel[i].Get_Now_Omega_Radian() * arm_cos_f32(Wheel_Azimuth[i]) * WHEEL_RADIUS / CHASSIS_RADIUS) / 4.0f;
+        // 实测轮速(m/s) = 电机输出轴角速度 * 轮半径
+        Wheel_Linear_Speed[i] = Motor_Wheel[i].Get_Now_Omega_Radian() * WHEEL_RADIUS;
     }
+
+    float best_error = 1e9f;
+    float best_vx = 0.0f;
+    float best_vy = 0.0f;
+    float best_w = 0.0f;
+    bool solved = false;
+
+    for (int skip = 0; skip < 4; skip++)
+    {
+        float cc = 0.0f, ss = 0.0f, cs = 0.0f, c_sum = 0.0f, s_sum = 0.0f;
+        float vc = 0.0f, vs = 0.0f, v_sum = 0.0f;
+
+        for (int i = 0; i < 4; i++)
+        {
+            if (i == skip)
+            {
+                continue;
+            }
+            float c = arm_cos_f32(Wheel_Azimuth[i]);
+            float s = arm_sin_f32(Wheel_Azimuth[i]);
+            float v = Wheel_Linear_Speed[i];
+            cc += c * c;
+            ss += s * s;
+            cs += c * s;
+            c_sum += c;
+            s_sum += s;
+            vc += v * c;
+            vs += v * s;
+            v_sum += v;
+        }
+
+        // 3x3 方程: [cc cs c_sum; cs ss s_sum; c_sum s_sum 3] * [Vx; Vy; w] = [vc; vs; v_sum]
+        float det = cc * (ss * 3.0f - s_sum * s_sum)
+                  - cs * (cs * 3.0f - s_sum * c_sum)
+                  + c_sum * (cs * s_sum - ss * c_sum);
+        if (fabsf(det) < 1e-6f)
+        {
+            continue;
+        }
+
+        float vx = (vc * (ss * 3.0f - s_sum * s_sum)
+                  - cs * (vs * 3.0f - s_sum * v_sum)
+                  + c_sum * (vs * s_sum - ss * v_sum)) / det;
+        float vy = (cc * (vs * 3.0f - s_sum * v_sum)
+                  - vc * (cs * 3.0f - s_sum * c_sum)
+                  + c_sum * (cs * v_sum - vs * c_sum)) / det;
+        float w  = (cc * (ss * v_sum - vs * s_sum)
+                  - cs * (cs * v_sum - vs * c_sum)
+                  + vc * (cs * s_sum - ss * c_sum)) / det;
+
+        // 用这组解预测被去掉的那个轮子, 误差越小说明这组解越可信
+        float pred = vx * arm_cos_f32(Wheel_Azimuth[skip])
+                   + vy * arm_sin_f32(Wheel_Azimuth[skip]) + w;
+        float error = fabsf(Wheel_Linear_Speed[skip] - pred);
+
+        if (error < best_error)
+        {
+            best_error = error;
+            best_vx = vx;
+            best_vy = vy;
+            best_w = w;
+            solved = true;
+        }
+    }
+
+    // 兜底: 四组都解不出来时退回普通最小二乘
+    if (!solved)
+    {
+        best_vx = 0.0f;
+        best_vy = 0.0f;
+        for (int i = 0; i < 4; i++)
+        {
+            best_vx += Wheel_Linear_Speed[i] * arm_cos_f32(Wheel_Azimuth[i]) / 2.0f;
+            best_vy += Wheel_Linear_Speed[i] * arm_sin_f32(Wheel_Azimuth[i]) / 2.0f;
+        }
+        best_error = 1e9f;
+    }
+
+    // 逐轮残差: 与一致解的偏离, 偏离最大且超过阈值的那个轮判为打滑(空转/悬空)
+    Slip_Wheel_Index = -1;
+    float max_abs_residual = 0.0f;
+    for (int i = 0; i < 4; i++)
+    {
+        Wheel_Slip_Residual[i] = Wheel_Linear_Speed[i]
+                               - (best_vx * arm_cos_f32(Wheel_Azimuth[i])
+                                + best_vy * arm_sin_f32(Wheel_Azimuth[i]) + best_w);
+        if (fabsf(Wheel_Slip_Residual[i]) > max_abs_residual)
+        {
+            max_abs_residual = fabsf(Wheel_Slip_Residual[i]);
+            Slip_Wheel_Index = i;
+        }
+    }
+
+    // 残差不够大, 或者连一致解都对不上(两个以上轮异常)时, 不判打滑
+    if ((max_abs_residual < Slip_Residual_Threshold) || (best_error > Slip_Residual_Threshold))
+    {
+        Slip_Wheel_Index = -1;
+    }
+
+    // 底盘几乎没有运动指令时(松杆/停车)不判打滑, 避免减速末段断扭导致"停不下来"
+    if (((fabsf(Target_Velocity_X) + fabsf(Target_Velocity_Y)) < Slip_Min_Command_Speed)
+        && (fabsf(Target_Omega) < Slip_Min_Command_Omega))
+    {
+        Slip_Wheel_Index = -1;
+    }
+
+    // ===== 速度估计开关 =====
+    // 1 = 恢复原始估计(除以4, 角速度用原公式): 与现有速度环整定匹配, 手感回到改动前
+    // 0 = 新的四组一致性估计(除以2, 角速度用陀螺): 更准, 但需要重新整定速度环
+#define CHASSIS_ESTIMATOR_ORIGINAL 1
+#if CHASSIS_ESTIMATOR_ORIGINAL
+    tmp_Velocity_Vx = 0.0f;
+    tmp_Velocity_Vy = 0.0f;
+    tmp_Omega = 0.0f;
+    for (int i = 0; i < 4; i++)
+    {
+        tmp_Velocity_Vx += (Wheel_Linear_Speed[i] * arm_cos_f32(Wheel_Azimuth[i])) / 4.0f;
+        tmp_Velocity_Vy += (Wheel_Linear_Speed[i] * arm_sin_f32(Wheel_Azimuth[i])) / 4.0f;
+        tmp_Omega      += (Wheel_Linear_Speed[i] * arm_cos_f32(Wheel_Azimuth[i]) / CHASSIS_RADIUS) / 4.0f;
+    }
+    // 原始估计下不做打滑判定
+    Slip_Wheel_Index = -1;
+#else
+    tmp_Velocity_Vx = best_vx;
+    tmp_Velocity_Vy = best_vy;
+    // 角速度直接取陀螺仪: 打滑时轮速反解不可信
+    tmp_Omega = IMU->Get_Gyro_Yaw();
+#endif
 
     //离心加速度补偿
     arm_sqrt_f32(H7_Offset_X * H7_Offset_X + H7_Offset_Y * H7_Offset_Y, &Distance_Offset);
@@ -391,12 +551,28 @@ void Class_Tricycle_Chassis::Force_Speed_Resolution()
                 Target_Wheel_Torque[i] += Motor_Wheel[i].Get_Now_Omega_Radian() / Wheel_Resistance_Omega_Threshold * Dynamic_Resistance_Wheel_Current[i];
             }
 
-            float tmp_theta = Wheel_Azimuth[i] - atan2f(Now_Velocity_Y_Chassis, Now_Velocity_X_Chassis);
-            float a = Now_Velocity_X_Chassis * Now_Velocity_X_Chassis + Now_Velocity_Y_Chassis * Now_Velocity_Y_Chassis;
-            float b = (Chassis_Radius * Now_Omega_Chassis) * (Chassis_Radius * Now_Omega_Chassis);
-            float c = a * a + b * b - 2 * a * b * arm_cos_f32(Wheel_Azimuth[i] - tmp_theta);
-            Theory_WHeel_Omega[i] = sqrtf(c) / WHEEL_RADIUS;
-            Slip_Rate[i] = (Theory_WHeel_Omega[i] - Motor_Wheel[i].Get_Now_Omega_Radian()) / Theory_WHeel_Omega[i];
+            //原公式量纲错误(a=v^2, b=(wR)^2 当成余弦定理的两边, c 是速度^4, sqrt 后是速度^2),
+            //且 Wheel_Azimuth[i]-tmp_theta 恒等于速度方向角, 不是轮子与速度的夹角; 注释保留
+            // float tmp_theta = Wheel_Azimuth[i] - atan2f(Now_Velocity_Y_Chassis, Now_Velocity_X_Chassis);
+            // float a = Now_Velocity_X_Chassis * Now_Velocity_X_Chassis + Now_Velocity_Y_Chassis * Now_Velocity_Y_Chassis;
+            // float b = (Chassis_Radius * Now_Omega_Chassis) * (Chassis_Radius * Now_Omega_Chassis);
+            // float c = a * a + b * b - 2 * a * b * arm_cos_f32(Wheel_Azimuth[i] - tmp_theta);
+            // Theory_WHeel_Omega[i] = sqrtf(c) / WHEEL_RADIUS;
+            //理论轮速(带符号, 输出轴 rad/s): 与 Chassis_Speed_Estimate 同一运动学模型
+            // v_i = Vx*cos(theta_i) + Vy*sin(theta_i) + w, w 为旋转项(与 omega*CHASSIS_RADIUS 同量纲)
+            float theory_linear = Now_Velocity_X_Chassis * arm_cos_f32(Wheel_Azimuth[i])
+                                + Now_Velocity_Y_Chassis * arm_sin_f32(Wheel_Azimuth[i])
+                                + Now_Omega_Chassis * CHASSIS_RADIUS;
+            Theory_WHeel_Omega[i] = theory_linear / WHEEL_RADIUS;
+            //除零保护: 理论轮速接近0时不算打滑率
+            if (fabsf(Theory_WHeel_Omega[i]) > 0.1f)
+            {
+                Slip_Rate[i] = (Theory_WHeel_Omega[i] - Motor_Wheel[i].Get_Now_Omega_Radian()) / Theory_WHeel_Omega[i];
+            }
+            else
+            {
+                Slip_Rate[i] = 0.0f;
+            }
             // Math_Constrain(&Slip_Rate[i], -1.0f, 1.0f);
             // if(Slip_Rate[i] < -0.3f){
             //     Target_Wheel_Torque[i] -= (Slip_Rate[i] + 0.3f) * 20000.0f; 
@@ -404,7 +580,16 @@ void Class_Tricycle_Chassis::Force_Speed_Resolution()
 
 
             // Target_Wheel_Torque[i] = (Math_Abs(Target_Wheel_Torque[i]) > 0.25f) ? Target_Wheel_Torque[i] : 0;
-            
+
+            // [防打滑] 单轮断扭: 该轮相对其余三轮明显超转(空转/悬空), 且力矩确实在驱动它的转动方向时,
+            // 直接把这一轮的力矩给 0, 只动这一个轮, 不改其他轮, 因此不会引入额外偏航/跑偏
+            if ((i == Slip_Wheel_Index)
+                && (fabsf(Wheel_Linear_Speed[i]) > Slip_Min_Wheel_Speed)
+                && (Target_Wheel_Torque[i] * Wheel_Linear_Speed[i] > 0.0f))
+            {
+                Target_Wheel_Torque[i] = 0.0f;
+            }
+
             Motor_Wheel[i].Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_TORQUE);
             Motor_Wheel[i].Set_Target_Torque(Target_Wheel_Torque[i]);
             Motor_Wheel[i].TIM_PID_PeriodElapsedCallback();

@@ -892,3 +892,64 @@ void Class_DJI_Motor_C620_Steer::MA600_Data_Process(Struct_CAN_Rx_Buffer *CAN_Rx
       
 }
 /************************ COPYRIGHT(C) USTC-ROBOWALKER **************************/
+
+void Class_Gimbal_Yaw_Motor_GM6020::TIM_PID_PeriodElapsedCallback()
+{
+    switch (Class_DJI_Motor_GM6020::DJI_Motor_Control_Method)
+    {
+    case DJI_Motor_Control_Method_OPENLOOP:
+        Class_DJI_Motor_GM6020::Out = Class_DJI_Motor_GM6020::Target_Torque /
+                                      Class_DJI_Motor_GM6020::Omega_Max *
+                                      Class_DJI_Motor_GM6020::Output_Max;
+        break;
+    case DJI_Motor_Control_Method_TORQUE:
+        PID_Torque.Set_Target(Class_DJI_Motor_GM6020::Target_Torque);
+        PID_Torque.Set_Now(Class_DJI_Motor_GM6020::Data.Now_Torque);
+        PID_Torque.TIM_Adjust_PeriodElapsedCallback();
+        Class_DJI_Motor_GM6020::Out = PID_Torque.Get_Out();
+        break;
+    case DJI_Motor_Control_Method_OMEGA:
+        PID_Omega.Set_Target(Class_DJI_Motor_GM6020::Target_Omega_Angle);
+        PID_Omega.Set_Now(Class_DJI_Motor_GM6020::Transform_Omega);
+        PID_Omega.TIM_Adjust_PeriodElapsedCallback();
+        Class_DJI_Motor_GM6020::Out = PID_Omega.Get_Out();
+        break;
+    case DJI_Motor_Control_Method_ANGLE:
+    {
+        PID_Angle.Set_Target(Class_DJI_Motor_GM6020::Target_Angle);
+        PID_Angle.Set_Now(Class_DJI_Motor_GM6020::Transform_Angle);
+        PID_Angle.TIM_Adjust_PeriodElapsedCallback();
+        //目标角速度前馈(与Pitch的DM电机一致): 位置环只修残差, 跟踪速度由上位机规划速度前馈给出
+        //非自瞄时Transform_Target_Vel被清0, 等价原逻辑; 单位与Transform_Omega一致(rad/s)
+        float Feedforward_Omega = Transform_Target_Vel;
+        Math_Constrain(&Feedforward_Omega, -8.0f, 8.0f);     //防止上位机速度异常
+        Class_DJI_Motor_GM6020::Target_Omega_Angle = PID_Angle.Get_Out() + Feedforward_Omega;
+
+        PID_Omega.Set_Target(Class_DJI_Motor_GM6020::Target_Omega_Angle);
+        PID_Omega.Set_Now(Class_DJI_Motor_GM6020::Transform_Omega);
+        PID_Omega.TIM_Adjust_PeriodElapsedCallback();
+
+        float tmp_Torque = J * Transform_Target_Acc + B * Transform_Target_Vel +
+                           Mgl * arm_cos_f32(Class_DJI_Motor_GM6020::Transform_Angle / 57.3f) + C;
+        float limited_out = PID_Omega.Get_Out() +
+                            tmp_Torque * 16384.0f / (3.0f * 0.741f);
+        Math_Constrain(&limited_out,
+                       -(float)Class_DJI_Motor_GM6020::Output_Max,
+                       (float)Class_DJI_Motor_GM6020::Output_Max);
+        Class_DJI_Motor_GM6020::Out = limited_out;
+    }
+        break;
+    case DJI_Motor_Control_Method_AGV_MODE:
+        break;
+    default:
+        Class_DJI_Motor_GM6020::Out = 0.0f;
+        break;
+    }
+    Class_DJI_Motor_GM6020::Output();
+}
+
+void Class_Gimbal_Yaw_Motor_GM6020::TIM_SMC_PeriodElapsedCallback()
+{
+    // 保留2026入口；原工程实际始终采用PID路径，这里不引入另一套输出语义。
+    TIM_PID_PeriodElapsedCallback();
+}

@@ -350,9 +350,9 @@ protected:
         float DR16_Keyboard_Chassis_Speed_Resolution_Big = 0.01f;
 
         //DR16云台yaw灵敏度系数(0.001PI表示yaw速度最大时为1rad/s)
-        float DR16_Yaw_Angle_Resolution = 0.0018f * PI * 57.29577951308232;
+        float DR16_Yaw_Angle_Resolution = 0.001f * PI * 57.29577951308232;
         //DR16云台pitch灵敏度系数(0.001PI表示pitch速度最大时为1rad/s)
-        float DR16_Pitch_Angle_Resolution = 0.0040f * PI* 57.29577951308232;
+        float DR16_Pitch_Angle_Resolution = 0.0020f * PI* 57.29577951308232;
 
         //DR16云台yaw灵敏度系数(0.001PI表示yaw速度最大时为1rad/s)
         float DR16_Yaw_Resolution = 0.003f * PI;
@@ -366,7 +366,7 @@ protected:
         //富斯遥控器死区
         float FS_i6X_Dead_Zone=0.03f;
 
-        float FS_i6X_Yaw_Angle_Resolution= 0.0023f * PI * 57.29577951308232;
+        float FS_i6X_Yaw_Angle_Resolution= 0.0015f * PI * 57.29577951308232;
         float FS_i6X_Pitch_Angle_Resolution= 0.010f * PI* 57.29577951308232;
         
         //迷你主机云台pitch自瞄控制系数

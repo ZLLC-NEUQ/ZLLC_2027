@@ -277,6 +277,85 @@ protected:
     void Output();
 };
 
+class Class_IMU;
+
+/**
+ * @brief Specialized, yaw轴电机类
+ *
+ */
+class Class_Gimbal_Yaw_SMC_Entry
+{
+public:
+    // 2026实际输出固定走PID；保留原SMC调参入口，不切换未验证的控制算法。
+    void Init(float, float, float, float) {}
+};
+
+class Class_Gimbal_Yaw_Motor_GM6020 : public Class_DJI_Motor_GM6020
+{
+public:
+    Class_Gimbal_Yaw_Motor_GM6020()
+    {
+        Zero_Position = 1.79245651f;
+    }
+
+    //陀螺仪获取云台角速度
+    Class_IMU *IMU;
+    Class_Gimbal_Yaw_SMC_Entry SMC_Control;
+
+    inline float Get_Trer_Rad_Yaw();
+    inline float Get_True_Gyro_Yaw();
+    inline float Get_True_Angle_Yaw();
+    inline float Get_Zero_Offset_Radian()
+    {
+        return Normalize_Angle_Radian_PI_to_PI(
+            Data.Now_Radian + (float)Encoder_Offset * 2.0f * PI / 8192.0f - Zero_Position);
+    }
+    inline float Get_Zero_Offset_Angle()
+    {
+        return Get_Zero_Offset_Radian() * 180.0f / PI;
+    }
+
+    inline void Set_Transform_Target_Vel(float value) { Transform_Target_Vel = value; }
+    inline void Set_Transform_Target_Acc(float value) { Transform_Target_Acc = value; }
+    inline void Set_Motor_Parameters(float __J, float __B, float __Mgl, float __C)
+    {
+        J = __J;
+        B = __B;
+        Mgl = __Mgl;
+        C = __C;
+    }
+
+    void Transform_Angle();
+    void TIM_PID_PeriodElapsedCallback();
+    void TIM_SMC_PeriodElapsedCallback();
+
+protected:
+    float True_Rad_Yaw = 0.0f;
+    float True_Angle_Yaw = 0.0f;
+    float True_Gyro_Yaw = 0.0f;
+    float J = 0.0f;
+    float B = 0.0f;
+    float Mgl = 0.0f;
+    float C = 0.0f;
+    float Transform_Target_Vel = 0.0f;
+    float Transform_Target_Acc = 0.0f;
+};
+
+float Class_Gimbal_Yaw_Motor_GM6020::Get_Trer_Rad_Yaw()
+{
+    return (True_Rad_Yaw);
+} 
+
+float Class_Gimbal_Yaw_Motor_GM6020::Get_True_Gyro_Yaw()
+{
+    return (True_Gyro_Yaw);
+}
+
+float Class_Gimbal_Yaw_Motor_GM6020::Get_True_Angle_Yaw()
+{
+    return (True_Angle_Yaw);
+}
+
 /**
  * @brief C610无刷电调, 自带扭矩环, 单片机控制输出扭矩
  *

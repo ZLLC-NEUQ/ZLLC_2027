@@ -47,7 +47,7 @@ void Class_Chariot::Init(float __DR16_Dead_Zone)
                             MAIN_YAW_ENCODER_OFFSET, 33.0f,
                             LK_Motor_Control_Method_ANGLE, LK_Motor_Control_Torque);
 
-        PID_Chassis_Fllow.Init(15.0f, 0.0f, 0.f, 0.0f, 8.0f, 8.0f);
+        PID_Chassis_Fllow.Init(8.0f, 0.0f, 0.f, 0.0f, 8.0f, 8.0f);
 
         //底盘
         Chassis.IMU = &Boardc_BMI;
@@ -365,6 +365,8 @@ void Class_Chariot::MiniPC_Data_Updata()
     //MiniPC.Set_Gimbal_Now_Pitch_Angle(Gimbal.Motor_Pitch.Get_Transform_Angle());   // Pitch反馈已换成外置IMU(-IMU_pitch+PITCH_IMU_OFFSET), 此处自动跟随同一基准
     MiniPC.Set_Gimbal_Now_Relative_Angle(Gimbal.Motor_Main_Yaw.Get_Now_Angle() - Reference_Angle_Chariot * 57.3f);
     MiniPC.Set_Gimbal_Now_Main_Yaw_Angle(Gimbal.Boardc_BMI.Get_Angle_Yaw());
+    //云台折叠状态反馈给上位机(导航组): 0未折叠/1折叠中/2到位/3卡住(超时未到位)
+    MiniPC.Set_Gimbal_Fold_State(Gimbal.fold_state);
 }
 #endif
 
@@ -605,7 +607,7 @@ void Class_Chariot::Control_Chassis()
     remote_velocity_y = fs_l_y * sqrt(1.0f - fs_l_x * fs_l_x / 2.0f) * Chassis.Get_Velocity_Y_Max();
 
     gimbal_velocity_y = -remote_velocity_y;             //遥控器前x 右y为正
-    gimbal_velocity_x =  remote_velocity_x;
+    gimbal_velocity_x = remote_velocity_x;
 
     //遥控器操作逻辑
     volatile int FS_i6x_Switch0_Status =FS_i6X.Get_SWA();
@@ -787,25 +789,36 @@ void Class_Chariot::Control_Gimbal()
 
     if(tmp_gimbal_yaw > 180.0f) tmp_gimbal_yaw -= 360.0f;
     else if(tmp_gimbal_yaw < -180.0f) tmp_gimbal_yaw += 360.0f;
-
+    //折叠手势(右1上+右2下), 与Control_Booster里的折叠条件保持一致
+    bool fold_gesture = (FS_i6X.Get_SWC() == FS_Switch_Status_UP) && (FS_i6X.Get_SWD() == FS_Switch_Status_DOWN);
     if (FS_i6X.Get_SWA() == FS_Switch_Status_DOWN) // 左1下 上位机
     {
-        // Fold_Cmd==0 时从 FOLD 过渡回来: 先置 unfold_pending, MINIPC 第一帧 Output 里会把三轴拉回正前方
-        if ((MiniPC.Get_Gimbal_Fold_Cmd() == 0) &&
-            (Gimbal.Get_Gimbal_Control_Type() == Gimbal_Control_Type_FOLD))
+        //折叠请求期间不要先置MINIPC: Output在另一个任务里跑, 若插在Control_Gimbal与Control_Booster之间会看到MINIPC
+        //→ fold_step被清零 → 折叠时反复抬头低头
+        bool fold_request = (MiniPC.Get_Gimbal_Fold_Cmd() == 1) || fold_gesture;
+        if (!fold_request)
         {
-            Gimbal.unfold_pending = 1;
+            // Fold_Cmd==0 时从 FOLD 过渡回来: 先置 unfold_pending, MINIPC 第一帧 Output 里会把三轴拉回正前方
+            if ((MiniPC.Get_Gimbal_Fold_Cmd() == 0) &&
+                (Gimbal.Get_Gimbal_Control_Type() == Gimbal_Control_Type_FOLD))
+            {
+                Gimbal.unfold_pending = 1;
+            }
+            Gimbal.Set_Gimbal_Control_Type(Gimbal_Control_Type_MINIPC);             //目标在云台Output更新
         }
-        Gimbal.Set_Gimbal_Control_Type(Gimbal_Control_Type_MINIPC);             //目标在云台Output更新
     }
     else // 左1下是遥控器控制
     {
-        // 中间遥控模式
-        Gimbal.Set_Gimbal_Control_Type(Gimbal_Control_Type_NORMAL);
+        //折叠手势期间不要先置NORMAL: 同上, 否则Output可能看到NORMAL → fold_step被清零 → 折叠时反复抬头低头
+        if (!fold_gesture)
+        {
+            // 中间遥控模式
+            Gimbal.Set_Gimbal_Control_Type(Gimbal_Control_Type_NORMAL);
 
-        // 设定角度
-        Gimbal.Set_Target_Main_Yaw_Angle(tmp_gimbal_yaw);
-        Gimbal.Set_Target_Pitch_Angle(tmp_gimbal_pitch);
+            // 设定角度
+            Gimbal.Set_Target_Main_Yaw_Angle(tmp_gimbal_yaw);
+            Gimbal.Set_Target_Pitch_Angle(tmp_gimbal_pitch);
+        }
     }
 }
 #endif

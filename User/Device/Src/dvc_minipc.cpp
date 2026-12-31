@@ -209,6 +209,8 @@ void Class_MiniPC::Output()
   Data_MCU_To_NUC.Gimbal_Now_Yaw_Angle_Main      = Now_Angle_Main_Yaw;
   Data_MCU_To_NUC.Gimbal_Now_Yaw_Angle           = Now_Angle_Yaw;
   Data_MCU_To_NUC.Chassis_Now_yaw_Angle          = (IMU->Get_Angle_Yaw() - Now_Angle_Relative);
+  //云台折叠状态反馈(导航组用): 0=未折叠/正常, 1=折叠中, 2=折叠到位, 3=折叠卡住(超时未到位)
+  Data_MCU_To_NUC.Gimbal_Fold_State              = Gimbal_Fold_State;
   Data_MCU_To_NUC.Game_Progress                  = (uint8_t)Referee->Get_Game_Stage();
   Data_MCU_To_NUC.free_respawn_ready             = Referee->Get_Sentry_Info().sentry_info & 0x1U;
   //Data_MCU_To_NUC.Self_HP                        = Referee->Get_HP();
@@ -382,6 +384,8 @@ void Class_MiniPC::TIM1msMod50_Alive_PeriodElapsedCallback()
     {
         //迷你主机断开连接
         MiniPC_Status =  MiniPC_Status_DISABLE;
+        // [折叠指令] 上位机离线时清掉折叠指令, 避免最后一帧的"折叠"被锁死, 掉线后无法用遥控器展开
+        Data_NUC_To_MCU.Gimbal_Fold_Cmd = 0;
     }
     else
     {

@@ -33,7 +33,7 @@
 #define MAIN_YAW_ENCODER_OFFSET 2048
 //小Yaw编码器零点相对炮管轴线的机械偏置(度, 负值), 所有控制分支下发目标角时统一加上
 //实测: 炮管正前时 Now_Angle=300°, 换算 Get_Zero_Offset_Angle = 300+149.41-102.70-360 ≈ -13.3°
-#define YAW_MOUNT_OFFSET (-13.3f)
+#define YAW_MOUNT_OFFSET (-18.3f)
 //Pitch反馈改用外置IMU时的零点偏置(度): 机械零位(编码器角≈0)时该值 = External_IMU.Get_Angle_Pitch()
 //标定: 车放水平台面, 遥控把pitch摆到编码器角≈0, 读 chariot.Gimbal.External_IMU.Get_Angle_Pitch() 填到这里
 #define PITCH_IMU_OFFSET (-2.5f)
@@ -47,11 +47,9 @@
 #define CRUISE_YAW_SPEED   1.3f                 //rad
 #define LIMIT_YAW_ANGLE    70.0f
 #define LOCK_ROLL 0.0f  //得测
-//#define ROLL_VERTICAL -2.6651f   //实测: 垂直姿态下Roll电机的绝对角(rad), 编码器未做零点校准前以此为准
-//#define FOLD_ROLL -1.7349f //实测: 垂直->水平(折叠) 的Roll角增量, rad; 3.5097-2.4968, 方向为正
-//#define ROLL_VERTICAL 3.6f   //实测: 垂直姿态下Roll电机的绝对角(rad), 编码器未做零点校准前以此为准
-#define ROLL_VERTICAL 3.5866785
-#define FOLD_ROLL -1.74721873f //实测: 垂直->水平(折叠) 的Roll角增量, rad; 3.5097-2.4968, 方向为正
+//#define ROLL_VERTICAL 3.61f
+extern float ROLL_VERTICAL;
+#define FOLD_ROLL -2.1f //实测: 垂直->水平(折叠) 的Roll角增量, rad; 3.5097-2.4968, 方向为正
 /**
  * @brief 云台控制类型
  *
@@ -79,153 +77,6 @@ struct IMU_Data
     float Omega_Y;
     float Omega_Z;
 };
-
-// 2026纯力矩模式在2027协议中复用MIT帧，Kp/Kd均置零。
-static const Enum_DM_Motor_Control_Method DM_Motor_Control_Method_MIT_TORQUE =
-    DM_Motor_Control_Method_MIT_OMEGA;
-
-enum Enum_DM_Motor_Control_Alg : uint8_t
-{
-    DM_Motor_DISANLE = 0,
-    DM_PID_Omega,
-    DM_PID_Angle,
-};
-
-/**
- * @brief 保留2026云台双环、前馈和力矩语义的2027达妙适配类
- */
-class Class_DM_Motor_J4310 : public Class_DM_Motor
-{
-public:
-    void Init(FDCAN_HandleTypeDef *hcan, Enum_DM_Motor_ID __CAN_ID,
-              Enum_DM_Motor_Control_Method __Control_Method,
-              int32_t __Position_Offset, float __Omega_Max, float __Torque_Max);
-    void Init(FDCAN_HandleTypeDef *hcan, Enum_DM_Motor_ID __CAN_ID,
-              Enum_DM_Motor_Control_Method __Control_Method, float __Angle_Max);
-
-    inline float Get_Transform_Angle() { return Transform_Angle; }
-    inline float Get_Transform_Omega() { return Transform_Omega; }
-    inline float Get_Output_Torque() { return Output_Torque; }
-
-    inline void Set_Transform_Angle(float value) { Transform_Angle = value; }
-    inline void Set_Transform_Omega(float value) { Transform_Omega = value; }
-    inline void Set_Transform_Target_Vel(float value) { Transform_Target_Vel = value; }
-    inline void Set_Transform_Target_Acc(float value) { Transform_Target_Acc = value; }
-    inline void Set_Motor_Parameters(float __J, float __B, float __Mgl, float __C)
-    {
-        J = __J;
-        B = __B;
-        Mgl = __Mgl;
-        C = __C;
-    }
-
-    void Set_DM_Motor_Control_Method(Enum_DM_Motor_Control_Method method);
-    inline void Set_DM_Motor_Control_Alg(Enum_DM_Motor_Control_Alg alg)
-    {
-        DM_Motor_Control_Alg = alg;
-    }
-
-    void TIM_PID_PeriodElapsedCallback() override;
-    void TIM_Process_PeriodElapsedCallback() override;
-    void Compensite_Out(float Compensite_Value);
-
-protected:
-    void Data_Process(uint8_t *Rx_Data) override;
-
-    Enum_DM_Motor_Control_Alg DM_Motor_Control_Alg = DM_PID_Omega;
-    bool Torque_Only = true;
-    // 位置反馈坐标偏移: Pitch保持[0, 2PI]故为PI; Roll置0后反馈与下发目标同为±Angle_Max
-    float Angle_Feedback_Offset = PI;
-    float J = 0.0f;
-    float B = 0.0f;
-    float Mgl = 0.0f;
-    float C = 0.0f;
-    float Transform_Target_Vel = 0.0f;
-    float Transform_Target_Acc = 0.0f;
-    float Transform_Angle = 0.0f;
-    float Transform_Omega = 0.0f;
-    float Out = 0.0f;
-    float Output_Angle = 0.0f;
-    float Output_Omega = 0.0f;
-    float Output_Torque = 0.0f;
-};
-
-/**
- * @brief Specialized, yaw轴电机类
- *
- */
-class Class_Gimbal_Yaw_SMC_Entry
-{
-public:
-    // 2026实际输出固定走PID；保留原SMC调参入口，不切换未验证的控制算法。
-    void Init(float, float, float, float) {}
-};
-
-class Class_Gimbal_Yaw_Motor_GM6020 : public Class_DJI_Motor_GM6020
-{
-public:
-    Class_Gimbal_Yaw_Motor_GM6020()
-    {
-        Zero_Position = 1.79245651f;
-    }
-
-    //陀螺仪获取云台角速度
-    Class_IMU *IMU;
-    Class_Gimbal_Yaw_SMC_Entry SMC_Control;
-
-    inline float Get_Trer_Rad_Yaw();
-    inline float Get_True_Gyro_Yaw();
-    inline float Get_True_Angle_Yaw();
-    inline float Get_Zero_Offset_Radian()
-    {
-        return Normalize_Angle_Radian_PI_to_PI(
-            Data.Now_Radian + (float)Encoder_Offset * 2.0f * PI / 8192.0f - Zero_Position);
-    }
-    inline float Get_Zero_Offset_Angle()
-    {
-        return Get_Zero_Offset_Radian() * 180.0f / PI;
-    }
-
-    inline void Set_Transform_Target_Vel(float value) { Transform_Target_Vel = value; }
-    inline void Set_Transform_Target_Acc(float value) { Transform_Target_Acc = value; }
-    inline void Set_Motor_Parameters(float __J, float __B, float __Mgl, float __C)
-    {
-        J = __J;
-        B = __B;
-        Mgl = __Mgl;
-        C = __C;
-    }
-
-    void Transform_Angle();
-    void TIM_PID_PeriodElapsedCallback();
-    void TIM_SMC_PeriodElapsedCallback();
-
-protected:
-    float True_Rad_Yaw = 0.0f;
-    float True_Angle_Yaw = 0.0f;
-    float True_Gyro_Yaw = 0.0f;
-    float J = 0.0f;
-    float B = 0.0f;
-    float Mgl = 0.0f;
-    float C = 0.0f;
-    float Transform_Target_Vel = 0.0f;
-    float Transform_Target_Acc = 0.0f;
-};
-
-float Class_Gimbal_Yaw_Motor_GM6020::Get_Trer_Rad_Yaw()
-{
-    return (True_Rad_Yaw);
-} 
-
-float Class_Gimbal_Yaw_Motor_GM6020::Get_True_Gyro_Yaw()
-{
-    return (True_Gyro_Yaw);
-}
-
-float Class_Gimbal_Yaw_Motor_GM6020::Get_True_Angle_Yaw()
-{
-    return (True_Angle_Yaw);
-}
 
 /**
  * @brief Specialized, pitch轴电机类
@@ -396,20 +247,6 @@ float Class_Gimbal_Roll_Motor_DM4310::Get_True_Gyro_Roll()
     return (True_Gyro_Roll);
 }
 
-class Class_Gimbal_Main_Yaw_Motor_LK : public Class_LK_Motor
-{
-public:
-    float Get_Transform_Angle() const { return Transform_Angle; }
-    float Get_Transform_Omega() const { return Transform_Omega; }
-    void Set_Transform_Omega(float omega) { Transform_Omega = omega; }
-    void Set_Transform_Angle(float angle) { Transform_Angle = angle; }
-    void TIM_Process_PeriodElapsedCallback();
-
-private:
-    float Transform_Angle = 0.0f;
-    float Transform_Omega = 0.0f;
-};
-
 /**
  * @brief Specialized, 云台类
  *
@@ -448,6 +285,12 @@ public:
 
     uint8_t unfold_pending = 0;  // Fold_Cmd==0 时由 ita_chariot 置 1, MINIPC 分支第一帧消费, 把三轴拉回正前方
 
+    uint8_t fold_step = 0;       // 折叠步骤: 0=大Yaw回正(此时Roll保持垂直), 1=Roll折叠; 提到成员变量便于Watch观察
+
+    // 折叠状态反馈给上位机(导航组): 0=未折叠/正常, 1=折叠中, 2=折叠到位, 3=折叠卡住(超时未到位)
+    uint8_t fold_state = 0;
+    uint16_t fold_timer = 0;     // 折叠计时(2ms控制周期+1), 判超时用
+
 
 
 
@@ -468,6 +311,8 @@ public:
     inline void Set_last_Cruise_Mode(int __last_mode_for_cruise);
 
     void TIM_Calculate_PeriodElapsedCallback();
+    // Roll MIT位置模式kp/kd: 按"离目标的误差"连续插值(替代原来的0.2rad硬切换)
+    void Set_Roll_MIT_KD(float target);
 
     uint32_t Single_time = 0;
 protected:
@@ -488,7 +333,7 @@ protected:
     // pitch轴最小值
     float Min_Pitch_Angle = -18.0f;
     // pitch轴最大值
-    float Max_Pitch_Angle = 20.0f ;
+    float Max_Pitch_Angle = 18.0f ;
     // roll轴最小值
     float Min_Roll_Angle = ROLL_VERTICAL + FOLD_ROLL;
     // roll轴最大值

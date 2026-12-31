@@ -434,3 +434,37 @@ void Class_LK_Motor::TIM_PID_PeriodElapsedCallback()
 
 /************************ COPYRIGHT(C) USTC-ROBOWALKER **************************/
 
+void Class_Gimbal_Main_Yaw_Motor_LK::TIM_Process_PeriodElapsedCallback()
+{
+    switch (LK_Motor_Control_Method)
+    {
+    case LK_Motor_Control_Method_TORQUE:
+        PID_Torque.Set_Target(Target_Torque);
+        PID_Torque.Set_Now(Data.Now_Current);
+        PID_Torque.TIM_Adjust_PeriodElapsedCallback();
+        Out = static_cast<int16_t>(PID_Torque.Get_Out());
+        break;
+    case LK_Motor_Control_Method_OMEGA:
+        PID_Omega.Set_Target(Target_Omega_Angle);
+        PID_Omega.Set_Now(Transform_Omega);
+        PID_Omega.TIM_Adjust_PeriodElapsedCallback();
+        Target_Current = PID_Omega.Get_Out();
+        Out = static_cast<int16_t>(Target_Current);
+        break;
+    case LK_Motor_Control_Method_ANGLE:
+        PID_Angle.Set_Target(Target_Angle);
+        PID_Angle.Set_Now(Transform_Angle);
+        PID_Angle.TIM_Adjust_PeriodElapsedCallback();
+        Target_Omega_Angle = PID_Angle.Get_Out();
+        PID_Omega.Set_Target(Target_Omega_Angle);
+        PID_Omega.Set_Now(Transform_Omega);
+        PID_Omega.TIM_Adjust_PeriodElapsedCallback();
+        Out = static_cast<int16_t>(PID_Omega.Get_Out());
+        break;
+    default:
+        Out = 0;
+        break;
+    }
+    Output();
+}
+

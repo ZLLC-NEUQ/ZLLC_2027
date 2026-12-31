@@ -13,7 +13,7 @@
 #include "ekf_tcm.h"
 #include "dvc_performance.h"
 
-float offsety = 0.0022f;
+float offsety = -0.003f;
 void Class_IMU::Init()
 {
     // 调度器启动前初始化；运行后计算态和消费态由不同任务分别持有。

@@ -275,6 +275,22 @@ protected:
     float Target_Wheel_Omega[4];
     float Target_Wheel_Torque[4];
 
+    // ===== 速度估计 / 打滑检测 =====
+    // 四轮实测线速度(m/s) = 电机输出轴角速度 * 轮半径
+    float Wheel_Linear_Speed[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // 四轮相对"其余三轮回溯一致解"的残差(m/s), 正=比预测快
+    float Wheel_Slip_Residual[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // 判定出的打滑轮下标, -1 表示没有
+    int Slip_Wheel_Index = -1;
+    // 残差超过该值(m/s)且该轮在转动才判定打滑
+    float Slip_Residual_Threshold = 99.20f;
+    // 判定打滑的最小轮速(m/s), 低速不判, 防噪声
+    float Slip_Min_Wheel_Speed = 0.15f;
+    // 底盘运动指令低于该值(m/s)时不判打滑, 避免停车/松杆阶段断扭导致停不下来
+    float Slip_Min_Command_Speed = 0.10f;
+    // 底盘角速度指令低于该值(rad/s)时不判打滑
+    float Slip_Min_Command_Omega = 0.30f;
+
     const float Wheel_Azimuth[4] = {PI / 4.0f,
                                 3.0f * PI / 4.0f,
                                 5.0f * PI / 4.0f,
@@ -310,10 +326,10 @@ const float WHEEL_AZIMUTH[3] = {0.0f, atan2f(-FRONT_TO_FRONT_CENTER_DISTANCE, -F
 const float WHELL_DIAMETER = 0.12f;	
 
 //底盘宽 单位m
-const float HALF_WIDTH = 0.356f;		
+const float HALF_WIDTH = 0.3f;		
 
 //底盘长 单位m
-const float HALF_LENGTH = 0.356f;	
+const float HALF_LENGTH = 0.3f;	
 
 //底盘中心到每个轮子轴心投影距离
 const float CHASSIS_RADIUS = (sqrt(HALF_LENGTH * HALF_LENGTH + HALF_WIDTH * HALF_WIDTH) / 2.0f);

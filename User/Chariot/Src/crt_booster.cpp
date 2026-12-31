@@ -242,14 +242,15 @@ void Class_Booster::Output()
         {
             // 停火
             Set_Friction_Control_Type(Friction_Control_Type_ENABLE);
+            // 角度环保留目标角继续走完; 速度环直接把目标速度给 0
             if (Motor_Driver.Get_Control_Method() == DJI_Motor_Control_Method_ANGLE)
             {
             }
             else if (Motor_Driver.Get_Control_Method() == DJI_Motor_Control_Method_OMEGA)
             {
-                Motor_Driver.Set_Target_Omega_Radian(0.0f);         
+                Motor_Driver.Set_Target_Omega_Radian(0);
             }
-      
+
             shoot_time = 0;
             //shoot_number = 0;
         }
@@ -328,6 +329,7 @@ void Class_Booster::Output()
         {
             bt = DWT_GetDeltaT(&booster_t);
             // 连发模式
+            // 正常连发
             Motor_Driver.Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_OMEGA);
             Motor_Friction_Left.Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_OMEGA);
             Motor_Friction_Right.Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_OMEGA);
@@ -395,6 +397,7 @@ void Class_Booster::Output()
 
 		//  			 }
              Motor_Driver.Set_Target_Omega_Radian(-Default_Driver_Omega * 2.5f);//测试用 平常注释; 负号=拨弹方向
+             //Motor_Driver.Set_Target_Omega_Radian(-20.0f * 2.0f * PI / 9.0f);
         //    else        //这里和最大热量有关
         //     {
         //         Motor_Driver.Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_OMEGA);

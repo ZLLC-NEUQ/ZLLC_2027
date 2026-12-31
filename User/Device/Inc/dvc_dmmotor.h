@@ -209,6 +209,11 @@ protected:
     Enum_DM_Motor_Status DM_Motor_Status = DM_Motor_Status_DISABLE;
     Struct_DM_Motor_Feedback Data = {};
 
+    // 已发送过的使能/失能状态: 使能帧只在状态变化(或上电首次/电机故障失能)时发,
+    // 避免每50ms重复发使能帧打断MIT位置模式下固件内部闭环
+    Enum_DM_Motor_Control_Status Alive_Sent_Status = DM_Motor_Control_Status_DISABLE;
+    bool Alive_Sent_Valid = false;
+
     //读写变量
     Enum_DM_Motor_Control_Status DM_Motor_Control_Status = DM_Motor_Control_Status_DISABLE;
     Enum_DM_Motor_Control_Method DM_Motor_Control_Method;
@@ -221,6 +226,98 @@ protected:
     //内部函数
     virtual void Pack_Control_Frame(float angle, float omega, float torque, float kp, float kd);
     virtual void Data_Process(uint8_t *Rx_Data);
+};
+
+/**
+ * @brief 2026纯力矩模式在2027协议中复用MIT帧, Kp/Kd均置零。
+ */
+static const Enum_DM_Motor_Control_Method DM_Motor_Control_Method_MIT_TORQUE =
+    DM_Motor_Control_Method_MIT_OMEGA;
+
+/**
+ * @brief 达妙适配类的控制算法选择
+ */
+enum Enum_DM_Motor_Control_Alg : uint8_t
+{
+    DM_Motor_DISANLE = 0,
+    DM_PID_Omega,
+    DM_PID_Angle,
+};
+
+/**
+ * @brief 保留2026云台双环、前馈和力矩语义的2027达妙适配类
+ */
+class Class_DM_Motor_J4310 : public Class_DM_Motor
+{
+public:
+    void Init(FDCAN_HandleTypeDef *hcan, Enum_DM_Motor_ID __CAN_ID,
+              Enum_DM_Motor_Control_Method __Control_Method,
+              int32_t __Position_Offset, float __Omega_Max, float __Torque_Max);
+    void Init(FDCAN_HandleTypeDef *hcan, Enum_DM_Motor_ID __CAN_ID,
+              Enum_DM_Motor_Control_Method __Control_Method, float __Angle_Max);
+
+    inline float Get_Transform_Angle() { return Transform_Angle; }
+    inline float Get_Transform_Omega() { return Transform_Omega; }
+    inline float Get_Output_Torque() { return Output_Torque; }
+
+    inline void Set_Transform_Angle(float value) { Transform_Angle = value; }
+    inline void Set_Transform_Omega(float value) { Transform_Omega = value; }
+    inline void Set_Transform_Target_Vel(float value) { Transform_Target_Vel = value; }
+    inline void Set_Transform_Target_Acc(float value) { Transform_Target_Acc = value; }
+    inline void Set_Motor_Parameters(float __J, float __B, float __Mgl, float __C)
+    {
+        J = __J;
+        B = __B;
+        Mgl = __Mgl;
+        C = __C;
+    }
+
+    void Set_DM_Motor_Control_Method(Enum_DM_Motor_Control_Method method);
+    inline void Set_DM_Motor_Control_Alg(Enum_DM_Motor_Control_Alg alg)
+    {
+        DM_Motor_Control_Alg = alg;
+    }
+    // Roll: 上电位置不同反馈角会多/少一整圈(2π), 把读数归一化到 ref±π 内, 并把偏移加回下发的目标角
+    inline void Set_Angle_Normalize(float ref)
+    {
+        Angle_Normalize_Enable = true;
+        Angle_Normalize_Ref    = ref;
+    }
+
+    void TIM_PID_PeriodElapsedCallback() override;
+    void TIM_Process_PeriodElapsedCallback() override;
+    void Compensite_Out(float Compensite_Value);
+
+    // 临时标定模式(测J/B/重力用, 测完删除): 置true时跳过双环PID, 直接输出恒力矩Calib_Torque(Nm)
+    bool Calib_Enable = false;
+    float Calib_Torque = 0.0f;
+
+protected:
+    void Data_Process(uint8_t *Rx_Data) override;
+
+    Enum_DM_Motor_Control_Alg DM_Motor_Control_Alg = DM_PID_Omega;
+    bool Torque_Only = true;
+    // 位置反馈坐标偏移: Pitch保持[0, 2PI]故为PI; Roll置0后反馈与下发目标同为±Angle_Max
+    float Angle_Feedback_Offset = PI;
+    // 反馈角归一化(仅Roll启用): 默认关闭, 偏移为0时不影响原有行为
+    bool  Angle_Normalize_Enable = false;
+    float Angle_Normalize_Ref    = 0.0f;
+    float Angle_Raw_Offset       = 0.0f;   // 归一化造成的偏移(原始读数 - 归一化读数), 下发目标时加回
+    float J = 0.0f;
+    float B = 0.0f;
+    float Mgl = 0.0f;
+    float C = 0.0f;
+    // CTC 摩擦补偿参数(CTC已回退, 注释保留备查)
+    // float CTC_FRICTION_C = 0.2f;
+    // float CTC_FRICTION_VS = 0.1f;
+    float Transform_Target_Vel = 0.0f;
+    float Transform_Target_Acc = 0.0f;
+    float Transform_Angle = 0.0f;
+    float Transform_Omega = 0.0f;
+    float Out = 0.0f;
+    float Output_Angle = 0.0f;
+    float Output_Omega = 0.0f;
+    float Output_Torque = 0.0f;
 };
 
 /* Exported variables --------------------------------------------------------*/

@@ -352,8 +352,27 @@ void Class_DM_Motor::TIM_Alive_PeriodElapsedCallback()
             return;
     }
 
+    // 电机反馈不是"使能"状态(上电未使能/过流过载过温等保护失能)时, 清掉已发标记, 下次Alive重发使能帧
+    // 这样故障自恢复能力和原来一样, 正常使能期间又不会每50ms重复发使能帧打断MIT位置模式的固件内部闭环
+    if (Alive_Sent_Valid && (Alive_Sent_Status == DM_Motor_Control_Status_ENABLE) &&
+        (Data.ErrorCode != ERROR_Enabled))
+    {
+        Alive_Sent_Valid = false;
+    }
+
+    // 使能/失能帧只在状态变化(或上电首次)时发一次
+    if (Alive_Sent_Valid && (Alive_Sent_Status == DM_Motor_Control_Status))
+    {
+        return;
+    }
+
     uint8_t *tx_data = (DM_Motor_Control_Status == DM_Motor_Control_Status_ENABLE) ? DM_Motor_CAN_Message_Enter : DM_Motor_CAN_Message_Exit;
-    CAN_Send_Data(CAN_Manage_Object->CAN_Handler, tx_id, tx_data, 8);
+    // 只有发送成功才记为已发, 发送失败(如CAN忙)下次Alive还会重试
+    if (CAN_Send_Data(CAN_Manage_Object->CAN_Handler, tx_id, tx_data, 8) == HAL_OK)
+    {
+        Alive_Sent_Status = DM_Motor_Control_Status;
+        Alive_Sent_Valid  = true;
+    }
 }
 
 /**
@@ -505,3 +524,150 @@ uint8_t Class_DM_Motor::Send_Control_Frame()
 }
 
 /************************ COPYRIGHT(C) USTC-ROBOWALKER **************************/
+
+void Class_DM_Motor_J4310::Init(FDCAN_HandleTypeDef *hcan, Enum_DM_Motor_ID __CAN_ID,
+                                Enum_DM_Motor_Control_Method __Control_Method,
+                                int32_t __Position_Offset, float __Omega_Max, float __Torque_Max)
+{
+    // 2026云台仅使用零位置偏移；角度反馈仍按原协议保持[0, 2PI]。
+    (void)__Position_Offset;
+    Class_DM_Motor::Init(hcan, __CAN_ID, __Control_Method,
+                         __Omega_Max, __Torque_Max, PI);
+    Torque_Only = (__Control_Method == DM_Motor_Control_Method_MIT_TORQUE);
+}
+
+void Class_DM_Motor_J4310::Init(FDCAN_HandleTypeDef *hcan, Enum_DM_Motor_ID __CAN_ID,
+                                Enum_DM_Motor_Control_Method __Control_Method, float __Angle_Max)
+{
+    Class_DM_Motor::Init(hcan, __CAN_ID, __Control_Method,
+                         20.94359f, 7.0f, __Angle_Max);
+    Angle_Feedback_Offset = 0.0f;   // Roll的位置反馈直接用±Angle_Max, 便于和下发目标一一对应
+    Torque_Only = (__Control_Method == DM_Motor_Control_Method_MIT_TORQUE);
+}
+
+void Class_DM_Motor_J4310::Set_DM_Motor_Control_Method(Enum_DM_Motor_Control_Method method)
+{
+    DM_Motor_Control_Method = method;
+    Torque_Only = (method == DM_Motor_Control_Method_MIT_TORQUE);
+}
+
+void Class_DM_Motor_J4310::Data_Process(uint8_t *Rx_Data)
+{
+    uint16_t tmp_position = (Rx_Data[1] << 8) | Rx_Data[2];
+    uint16_t tmp_omega = (Rx_Data[3] << 4) | (Rx_Data[4] >> 4);
+    uint16_t tmp_torque = ((Rx_Data[4] & 0x0f) << 8) | Rx_Data[5];
+
+    Data.CAN_ID = Rx_Data[0] & 0x0f;
+    Data.ErrorCode = static_cast<Enum_DM_Motor_ErrorCode>(Rx_Data[0] >> 4);
+    // 位置按电机端PMAX(Angle_Max)线性还原, 与Pack_Control_Frame的发送坐标一致
+    // Pitch(Angle_Max=PI)再加PI偏移, 保持原来的[0, 2PI]坐标; Roll偏移为0, 即±Angle_Max
+    Data.Now_Angle = Math_Int_To_Float(tmp_position, 0, (1 << 16) - 1, -Angle_Max, Angle_Max) + Angle_Feedback_Offset;
+    // 反馈角归一化(Roll): 上电位置不同读数会多/少一整圈(2π), 折到 ref±π 内; 偏移记录下来供下发目标时补回
+    if (Angle_Normalize_Enable)
+    {
+        float norm = Data.Now_Angle;
+        while (norm - Angle_Normalize_Ref >=  PI) norm -= 2.0f * PI;
+        while (norm - Angle_Normalize_Ref <  -PI) norm += 2.0f * PI;
+        Angle_Raw_Offset = Data.Now_Angle - norm;
+        Data.Now_Angle   = norm;
+    }
+    Data.Now_Omega = Math_Int_To_Float(tmp_omega, 0, (1 << 12) - 1, -Omega_Max, Omega_Max);
+    Data.Now_Torque = Math_Int_To_Float(tmp_torque, 0, (1 << 12) - 1, -Torque_Max, Torque_Max);
+    Data.Now_MOS_Temperature = Rx_Data[6] + CELSIUS_TO_KELVIN;
+    Data.Now_Rotor_Temperature = Rx_Data[7] + CELSIUS_TO_KELVIN;
+}
+
+void Class_DM_Motor_J4310::TIM_PID_PeriodElapsedCallback()
+{
+    if (DM_Motor_Control_Method == DM_Motor_Control_Method_MIT_TORQUE)
+    {
+        // 临时标定模式(测J/B/重力用, 测完删除): 跳过双环PID, 直接输出恒力矩Calib_Torque
+        if (Calib_Enable)
+        {
+            Out = 0.0f;
+            Output_Torque = Calib_Torque;
+        }
+        else if (DM_Motor_Control_Alg == DM_PID_Omega)
+        {
+            PID_Omega.Set_Now(Transform_Omega);
+            PID_Omega.Set_Target(Target_Omega);
+            PID_Omega.TIM_Adjust_PeriodElapsedCallback();
+
+            Out = PID_Omega.Get_Out();
+            Output_Torque = Torque_Max / 2048.0f * Out;
+        }
+        else if (DM_Motor_Control_Alg == DM_PID_Angle)
+        {
+            // CTC 计算力矩控制(试验失败, 回退双环, 注释保留备查):
+            // // α_des = Kp·e + Ki·∫e + Kd·ė (PID_Angle 输出, 度/s²)
+            // PID_Angle.Set_Now(Transform_Angle);
+            // PID_Angle.Set_Target(Target_Angle);
+            // PID_Angle.TIM_Adjust_PeriodElapsedCallback();
+            // float alpha_des = PID_Angle.Get_Out() / 57.2958f + Transform_Target_Acc;
+            // float tau = J * alpha_des + B * Transform_Omega;
+            // tau += CTC_FRICTION_C * tanhf(Transform_Omega / CTC_FRICTION_VS);
+            // Out = tau / (Torque_Max / 2048.0f);
+            // Math_Constrain(&Out, -2048.0f, 2048.0f);
+            // Output_Torque = Torque_Max / 2048.0f * Out;
+
+            PID_Angle.Set_Now(Transform_Angle);
+            PID_Angle.Set_Target(Target_Angle);
+            PID_Angle.TIM_Adjust_PeriodElapsedCallback();
+            //目标角速度前馈(标准二自由度): 位置环只负责修正残差, 跟踪速度由上位机的速度前馈直接给出
+            //前馈只作用于参考通道, 不改变闭环稳定性; 上位机没实现该字段时它恒为0, 等价于原逻辑
+            float Feedforward_Omega = Transform_Target_Vel;
+            Math_Constrain(&Feedforward_Omega, -8.0f, 8.0f);     //防止上位机速度异常
+            Target_Omega = PID_Angle.Get_Out() + Feedforward_Omega;
+
+            PID_Omega.Set_Now(Transform_Omega);
+            PID_Omega.Set_Target(Target_Omega);
+            PID_Omega.TIM_Adjust_PeriodElapsedCallback();
+
+            Out = PID_Omega.Get_Out();
+            float tmp_Torque = J * Transform_Target_Acc + B * Transform_Target_Vel;
+            Out += tmp_Torque / (Torque_Max / 2048.0f);
+            Output_Torque = Torque_Max / 2048.0f * Out;
+        }
+        else if (DM_Motor_Control_Alg == DM_Motor_DISANLE)
+        {
+            Out = 0.0f;
+            Output_Angle = 0.0f;
+            Output_Omega = 0.0f;
+            Output_Torque = 0.0f;
+        }
+    }
+    else if (DM_Motor_Control_Method == DM_Motor_Control_Method_POSITION_OMEGA)
+    {
+        Output_Angle = Target_Angle;
+        Output_Omega = Target_Omega;
+    }
+    else if (DM_Motor_Control_Method == DM_Motor_Control_Method_MIT_POSITION)
+    {
+        // MIT位置模式: 位置环在电机内部闭环, MCU只负责把目标角/目标速度/前馈力矩打包下发
+        Output_Angle = Target_Angle;
+        Output_Omega = Target_Omega;
+        Output_Torque = Target_Torque;
+    }
+    else
+    {
+        Out = 0.0f;
+        Output_Angle = 0.0f;
+        Output_Omega = 0.0f;
+        Output_Torque = 0.0f;
+    }
+}
+
+void Class_DM_Motor_J4310::TIM_Process_PeriodElapsedCallback()
+{
+    // Roll 反馈已归一化到 ref±π, 电机内部PD用的是它自己的原始坐标, 所以目标角要加回同一偏移
+    Pack_Control_Frame(Output_Angle + Angle_Raw_Offset, Output_Omega, Output_Torque,
+                       Torque_Only ? 0.0f : MIT_K_P,
+                       Torque_Only ? 0.0f : MIT_K_D);
+    Send_Control_Frame();
+}
+
+void Class_DM_Motor_J4310::Compensite_Out(float Compensite_Value)
+{
+    Output_Torque += Compensite_Value;
+    Math_Constrain(&Output_Torque, -Torque_Max, Torque_Max);
+}
