@@ -325,6 +325,17 @@ public:
         C = __C;
     }
 
+    inline void Set_Torque_Tracking_Gains(float kp, float kd, float ki,
+                                          float integral_limit)
+    {
+        Torque_Tracking_Kp = kp;
+        Torque_Tracking_Kd = kd;
+        Torque_Tracking_Ki = ki;
+        Torque_Tracking_Integral_Limit = integral_limit;
+        Torque_Tracking_Enable = true;
+    }
+    inline void Reset_Torque_Tracking_Integral() { Torque_Tracking_Integral = 0.0f; }
+
     void Transform_Angle();
     void TIM_PID_PeriodElapsedCallback();
     void TIM_SMC_PeriodElapsedCallback();
@@ -339,6 +350,12 @@ protected:
     float C = 0.0f;
     float Transform_Target_Vel = 0.0f;
     float Transform_Target_Acc = 0.0f;
+    bool Torque_Tracking_Enable = false;
+    float Torque_Tracking_Kp = 0.0f;
+    float Torque_Tracking_Kd = 0.0f;
+    float Torque_Tracking_Ki = 0.0f;
+    float Torque_Tracking_Integral = 0.0f;
+    float Torque_Tracking_Integral_Limit = 0.0f;
 };
 
 float Class_Gimbal_Yaw_Motor_GM6020::Get_Trer_Rad_Yaw()

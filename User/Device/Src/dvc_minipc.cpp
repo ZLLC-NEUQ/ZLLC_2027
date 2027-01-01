@@ -12,6 +12,7 @@
 /* includes ------------------------------------------------------------------*/
 
 #include "dvc_minipc.h"
+#include "dvc_dwt.h"
 #include "crt_chassis.h"
 #include "usbd_cdc_if.h"
 
@@ -93,7 +94,15 @@ bool Class_MiniPC::Process_Rx_Frame(const uint8_t *Frame, uint16_t Length)
         return false;
     }
 
+    const uint64_t rx_time_us = DWT_GetTimeline_us();
+    if (Trajectory_Current_Rx_Time_us != 0U)
+    {
+        Data_NUC_To_MCU_Previous = Data_NUC_To_MCU;
+        Trajectory_Previous_Rx_Time_us = Trajectory_Current_Rx_Time_us;
+        Trajectory_Has_Previous = true;
+    }
     memcpy(&Data_NUC_To_MCU, Frame, PACKET_LEN);
+    Trajectory_Current_Rx_Time_us = rx_time_us;
     Rx_Chassis_Target_Omega = Data_NUC_To_MCU.Chassis_Angular_Velocity_Yaw / 100.0f;
     Rx_Chassis_Target_Velocity_X = Data_NUC_To_MCU.Move_Linear_Velocity_X / 100.0f * sqrt(2.0f);
     Rx_Chassis_Target_Velocity_Y = Data_NUC_To_MCU.Move_Linear_Velocity_Y / 100.0f * sqrt(2.0f);
@@ -111,6 +120,25 @@ bool Class_MiniPC::Process_Rx_Frame(const uint8_t *Frame, uint16_t Length)
     Sentry_Cmd = Data_NUC_To_MCU.Sentry_Cmd;
     Sentry_Cmd_Pending = true;
     return true;
+}
+
+float Class_MiniPC::Interpolate_Trajectory(float current, float previous) const
+{
+    if (!Trajectory_Has_Previous || Trajectory_Current_Rx_Time_us <= Trajectory_Previous_Rx_Time_us)
+    {
+        return current;
+    }
+
+    const uint64_t now_us = DWT_GetTimeline_us();
+    if (now_us <= Trajectory_Current_Rx_Time_us)
+    {
+        return current;
+    }
+    const float sample_period_us = static_cast<float>(Trajectory_Current_Rx_Time_us - Trajectory_Previous_Rx_Time_us);
+    float extrapolation = static_cast<float>(now_us - Trajectory_Current_Rx_Time_us) / sample_period_us;
+    // 只外推一个采样周期。掉线保护仍由 MiniPC alive 逻辑负责。
+    Math_Constrain(&extrapolation, 0.0f, 1.0f);
+    return current + extrapolation * (current - previous);
 }
 
 void Class_MiniPC::Data_Process(Enum_MiniPC_Data_Source Data_Source)

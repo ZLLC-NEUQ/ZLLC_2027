@@ -581,13 +581,7 @@ void Class_DM_Motor_J4310::TIM_PID_PeriodElapsedCallback()
 {
     if (DM_Motor_Control_Method == DM_Motor_Control_Method_MIT_TORQUE)
     {
-        // 临时标定模式(测J/B/重力用, 测完删除): 跳过双环PID, 直接输出恒力矩Calib_Torque
-        if (Calib_Enable)
-        {
-            Out = 0.0f;
-            Output_Torque = Calib_Torque;
-        }
-        else if (DM_Motor_Control_Alg == DM_PID_Omega)
+        if (DM_Motor_Control_Alg == DM_PID_Omega)
         {
             PID_Omega.Set_Now(Transform_Omega);
             PID_Omega.Set_Target(Target_Omega);
@@ -595,6 +589,37 @@ void Class_DM_Motor_J4310::TIM_PID_PeriodElapsedCallback()
 
             Out = PID_Omega.Get_Out();
             Output_Torque = Torque_Max / 2048.0f * Out;
+        }
+        else if (DM_Motor_Control_Alg == DM_PID_Torque_Tracking)
+        {
+            float position_error_deg = Target_Angle - Transform_Angle;
+            while (position_error_deg > 180.0f) position_error_deg -= 360.0f;
+            while (position_error_deg < -180.0f) position_error_deg += 360.0f;
+            const float position_error_rad = position_error_deg / 57.295779513f;
+            const float velocity_error_rad_s = Transform_Target_Vel - Transform_Omega;
+
+            // 只在小误差区积分，防止切入自瞄的大阶跃把力矩积分顶饱和。
+            if (Torque_Tracking_Ki != 0.0f && fabsf(position_error_rad) < 0.35f)
+            {
+                Torque_Tracking_Integral += position_error_rad * 0.002f;
+                Math_Constrain(&Torque_Tracking_Integral,
+                               -Torque_Tracking_Integral_Limit,
+                               Torque_Tracking_Integral_Limit);
+            }
+            else if (fabsf(position_error_rad) >= 0.35f)
+            {
+                Torque_Tracking_Integral = 0.0f;
+            }
+
+            float torque_command = J * Transform_Target_Acc + B * Transform_Target_Vel +
+                                   Torque_Tracking_Kp * position_error_rad +
+                                   Torque_Tracking_Kd * velocity_error_rad_s +
+                                   Torque_Tracking_Ki * Torque_Tracking_Integral;
+            Math_Constrain(&torque_command, -Torque_Max, Torque_Max);
+            Output_Angle = 0.0f;
+            Output_Omega = 0.0f;
+            Output_Torque = torque_command;
+            Out = torque_command / (Torque_Max / 2048.0f);
         }
         else if (DM_Motor_Control_Alg == DM_PID_Angle)
         {
@@ -615,9 +640,10 @@ void Class_DM_Motor_J4310::TIM_PID_PeriodElapsedCallback()
             PID_Angle.TIM_Adjust_PeriodElapsedCallback();
             //目标角速度前馈(标准二自由度): 位置环只负责修正残差, 跟踪速度由上位机的速度前馈直接给出
             //前馈只作用于参考通道, 不改变闭环稳定性; 上位机没实现该字段时它恒为0, 等价于原逻辑
+            // 位置环输出是度/s，速度环和电机反馈使用 rad/s，转换只能发生一次。
             float Feedforward_Omega = Transform_Target_Vel;
             Math_Constrain(&Feedforward_Omega, -8.0f, 8.0f);     //防止上位机速度异常
-            Target_Omega = PID_Angle.Get_Out() + Feedforward_Omega;
+            Target_Omega = PID_Angle.Get_Out() / 57.295779513f + Feedforward_Omega;
 
             PID_Omega.Set_Now(Transform_Omega);
             PID_Omega.Set_Target(Target_Omega);

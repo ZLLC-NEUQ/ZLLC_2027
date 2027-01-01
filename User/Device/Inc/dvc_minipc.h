@@ -15,6 +15,7 @@
 /* Includes ------------------------------------------------------------------*/
 
 #include <string.h>
+#include <stdint.h>
 #include "main.h"
 #include "drv_usb.h"
 #include "dvc_sync.h"
@@ -510,6 +511,12 @@ protected:
     Enum_MiniPC_Status MiniPC_Status = MiniPC_Status_DISABLE;
     //迷你主机对外接口信息
     Struct_MiniPC_Rx_Data Data_NUC_To_MCU;
+    // 最近两帧轨迹及其接收时刻。控制任务在两帧之间按上一帧斜率外推，
+    // 避免 USB 到达抖动直接变成云台目标抖动。
+    Struct_MiniPC_Rx_Data Data_NUC_To_MCU_Previous;
+    uint64_t Trajectory_Previous_Rx_Time_us = 0;
+    uint64_t Trajectory_Current_Rx_Time_us = 0;
+    bool Trajectory_Has_Previous = false;
     //迷你主机对外接口信息
     Struct_MiniPC_Tx_Data Data_MCU_To_NUC;
     //Struct_MiniPC_Aimmer_Tx_Data Data_MCU_To_NUC_Aimmer;
@@ -559,6 +566,7 @@ protected:
 
     void Data_Process(Enum_MiniPC_Data_Source Data_Source);
     bool Process_Rx_Frame(const uint8_t *Frame, uint16_t Length);
+    float Interpolate_Trajectory(float current, float previous) const;
     void Output();
 };
 /* Exported variables --------------------------------------------------------*/
@@ -582,7 +590,7 @@ float Class_MiniPC::Get_Now_Relative_Angle()
 
 float Class_MiniPC::Get_Rx_Pitch_Angle()
 {
-    return (Rx_Angle_Pitch);
+    return Interpolate_Trajectory(Data_NUC_To_MCU.pitch, Data_NUC_To_MCU_Previous.pitch);
 }
 /**
  * @brief 获取yaw
@@ -591,7 +599,7 @@ float Class_MiniPC::Get_Rx_Pitch_Angle()
  */
 float Class_MiniPC::Get_Rx_Yaw_Angle()
 {
-    return (Rx_Angle_Yaw);
+    return Interpolate_Trajectory(Data_NUC_To_MCU.yaw, Data_NUC_To_MCU_Previous.yaw);
 }
 
 
@@ -664,19 +672,19 @@ inline uint8_t Class_MiniPC::Get_Gimbal_Fold_Cmd()
 }
 inline float Class_MiniPC::Get_yaw_vel()
 {
-  return (Data_NUC_To_MCU.yaw_vel);
+  return Interpolate_Trajectory(Data_NUC_To_MCU.yaw_vel, Data_NUC_To_MCU_Previous.yaw_vel);
 }
 inline float Class_MiniPC::Get_pitch_vel()
 {
-  return (Data_NUC_To_MCU.pitch_vel);
+  return Interpolate_Trajectory(Data_NUC_To_MCU.pitch_vel, Data_NUC_To_MCU_Previous.pitch_vel);
 }
 inline float Class_MiniPC::Get_yaw_acc()
 {
-  return (Data_NUC_To_MCU.yaw_acc);
+  return Interpolate_Trajectory(Data_NUC_To_MCU.yaw_acc, Data_NUC_To_MCU_Previous.yaw_acc);
 }
 inline float Class_MiniPC::Get_pitch_acc()
 {
-  return (Data_NUC_To_MCU.pitch_acc);
+  return Interpolate_Trajectory(Data_NUC_To_MCU.pitch_acc, Data_NUC_To_MCU_Previous.pitch_acc);
 }
 
 // /**

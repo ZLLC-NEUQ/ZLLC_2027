@@ -24,6 +24,18 @@
 /* Function prototypes -------------------------------------------------------*/
 #define LOCK_Omega 0.0f
 
+// 云台控制任务固定以 2 ms 调度。角度环使用度，速度环和动力学前馈使用
+// 国际单位制的弧度、弧度每秒和弧度每二次方秒。
+static constexpr float GIMBAL_CONTROL_PERIOD_S = 0.002f;
+static constexpr float GIMBAL_RAD_TO_DEG = 57.295779513f;
+static constexpr float PITCH_ENCODER_ZERO_RAD = 5.37f;
+static constexpr float PITCH_OMEGA_LPF_ALPHA = 0.386f; // 2 ms, 一阶低通约 50 Hz
+// 单层力矩反馈的初始值。它们是带宽起点，不是车辆辨识结果，详见交接文档。
+static constexpr float YAW_TRACK_KP_NM_PER_RAD = 25.0f;
+static constexpr float YAW_TRACK_KD_NM_PER_RAD_S = 0.8f;
+static constexpr float PITCH_TRACK_KP_NM_PER_RAD = 25.0f;
+static constexpr float PITCH_TRACK_KD_NM_PER_RAD_S = 0.8f;
+
 //折叠/抬升限速: 离目标远时kp小 + 加一点kd, 靠近目标恢复kp并减小kd
 #define FOLD_KD_FAR 0.025f
 #define FOLD_KD_NEAR 0.0f
@@ -58,6 +70,16 @@ void Angle_Continuity_Process(float* Target_Angle, float Now_Angle){
     }
 }
 
+// 上位机和规划器使用“炮管正前方为 0°”的坐标。小Yaw电机反馈以安装零点为
+// 原点，必须先加机械安装偏置，再相对当前反馈做最短弧处理。
+static float Make_Yaw_Motor_Target(float barrel_angle_deg, float now_motor_angle_deg)
+{
+    Math_Constrain(&barrel_angle_deg, -LIMIT_YAW_ANGLE, LIMIT_YAW_ANGLE);
+    float motor_target_deg = barrel_angle_deg + YAW_MOUNT_OFFSET;
+    Angle_Continuity_Process(&motor_target_deg, now_motor_angle_deg);
+    return motor_target_deg;
+}
+
 /**
  * @brief 云台初始化
  *
@@ -72,20 +94,20 @@ void Class_Gimbal::Init()
     External_IMU.Init(7.9999998e-05);
 
     // main电机
-    Motor_Main_Yaw.PID_Angle.Init(0.60f, 0.0f, 0.002f, 0.0f, 3, 25);
-    Motor_Main_Yaw.PID_Omega.Init(1500.0f, 0.0f, 0.0f, 0.0f, 400.0f, 4096.0f);
-    Motor_Main_Yaw.PID_Torque.Init(0.f, 0.0f, 0.0f, 0.0f, Motor_Main_Yaw.Get_Output_Max(), Motor_Main_Yaw.Get_Output_Max());            //这样一直输出的都是0，失能
+    Motor_Main_Yaw.PID_Angle.Init(0.60f, 0.0f, 0.002f, 0.0f, 3, 25, 0.0f, 0.0f, 0.0f, GIMBAL_CONTROL_PERIOD_S);
+    Motor_Main_Yaw.PID_Omega.Init(1500.0f, 0.0f, 0.0f, 0.0f, 400.0f, 4096.0f, 0.0f, 0.0f, 0.0f, GIMBAL_CONTROL_PERIOD_S);
+    Motor_Main_Yaw.PID_Torque.Init(0.f, 0.0f, 0.0f, 0.0f, Motor_Main_Yaw.Get_Output_Max(), Motor_Main_Yaw.Get_Output_Max(), 0.0f, 0.0f, 0.0f, GIMBAL_CONTROL_PERIOD_S);            //这样一直输出的都是0，失能
    
     Motor_Main_Yaw.Init(&hfdcan2, LK_Motor_ID_0x141, 200.0f,
                         MAIN_YAW_ENCODER_OFFSET, 33.0f,
                         LK_Motor_Control_Method_ANGLE, LK_Motor_Control_Torque);
 
     // yaw轴电机  0.6876f `
-    Motor_Yaw.PID_Angle.Init(0.8f, 0.0f, 0.0f, 0.012f, 10, 10);
+    Motor_Yaw.PID_Angle.Init(0.8f, 0.0f, 0.0f, 0.012f, 10, 10, 0.0f, 0.0f, 0.0f, GIMBAL_CONTROL_PERIOD_S);
     //Kp给大容易因为大小Yaw联动的噪声出问题，达不到理想的想要，用大Ki补偿误差，还有Ki对抖动不敏感（积分，相位延迟）强制补偿掉，也可以尝试LESO，但他可能对噪声敏感一些（重在抗扰动）
     //Ki太大对阶跃信号抖动滞后，不用了
-    Motor_Yaw.PID_Omega.Init(3600.0f, 500.0f, 0.0f, 0.0f, Motor_Yaw.Get_Output_Max(), Motor_Yaw.Get_Output_Max());
-    Motor_Yaw.PID_Torque.Init(0.f, 0.0f, 0.0f, 0.0f, Motor_Yaw.Get_Output_Max(), Motor_Yaw.Get_Output_Max());
+    Motor_Yaw.PID_Omega.Init(3600.0f, 500.0f, 0.0f, 0.0f, Motor_Yaw.Get_Output_Max(), Motor_Yaw.Get_Output_Max(), 0.0f, 0.0f, 0.0f, GIMBAL_CONTROL_PERIOD_S);
+    Motor_Yaw.PID_Torque.Init(0.f, 0.0f, 0.0f, 0.0f, Motor_Yaw.Get_Output_Max(), Motor_Yaw.Get_Output_Max(), 0.0f, 0.0f, 0.0f, GIMBAL_CONTROL_PERIOD_S);
 
     Motor_Yaw.SMC_Control.Init(0.005, 85.0, 85.0, 5.0);
 
@@ -107,11 +129,18 @@ void Class_Gimbal::Init()
     //Pitch外环 Ki 2.0→0.3: 原Ki是Kp的2.5倍, PI零点2.5rad/s, 0.5~1Hz动态轨迹上有-20~-38°相位滞后且积分易顶饱和;
     //稳态重力差已由重力前馈Pitch_Compensite_Output抵消, 不需要大积分硬推
     //原: Init(0.8f, 2.0f, 0.001f, 0.0f, 4.0f, 10.0f)
-    Motor_Pitch.PID_Angle.Init(0.8f, 0.3f, 0.001f, 0.0f, 4.0f, 10.0f);
-    Motor_Pitch.PID_Omega.Init(400.0f, 30.f, 0.0f, 0.0f, 2048.0f, 2048.0f);
+    Motor_Pitch.PID_Angle.Init(0.8f, 0.3f, 0.001f, 0.0f, 4.0f, 10.0f, 0.0f, 0.0f, 0.0f, GIMBAL_CONTROL_PERIOD_S);
+    Motor_Pitch.PID_Omega.Init(400.0f, 30.f, 0.0f, 0.0f, 2048.0f, 2048.0f, 0.0f, 0.0f, 0.0f, GIMBAL_CONTROL_PERIOD_S);
     //CTC 试验参数(已回退, 注释保留备查):
     // Motor_Pitch.PID_Angle.Init(600.0f, 0.0f, 60.0f, 0.0f, 4.0f, 10.0f, 0.0f, 0.0f, 0.0f, 0.002f, 0.0f);
     Motor_Pitch.Init(&hfdcan1, DM_Motor_ID_0x02, DM_Motor_Control_Method_MIT_TORQUE, 0.0f, 30.0f, 7.0f);
+    Motor_Pitch.Set_Torque_Tracking_Gains(PITCH_TRACK_KP_NM_PER_RAD,
+                                          PITCH_TRACK_KD_NM_PER_RAD_S,
+                                          0.0f, 0.0f);
+
+    Motor_Yaw.Set_Torque_Tracking_Gains(YAW_TRACK_KP_NM_PER_RAD,
+                                        YAW_TRACK_KD_NM_PER_RAD_S,
+                                        0.0f, 0.0f);
 
     // Motor_Pitch.Set_Motor_Parameters(0.0f, 0.0f, 0.0f, 0.0f);
     Motor_Yaw.Set_Motor_Parameters(0.024701f, 0.0f, 0.0f, 0.0f);
@@ -145,31 +174,11 @@ void Class_Gimbal::Init()
  *
  */
 float tmp_Target_Angle = 0.0f, tmp_Target_Pitch_Angle = 0.0f;
-//float test_c =  0.5895f;
-//float test_c =  0.5f;
-// 实测重力矩幅值: T_hold约1.4Nm(含静摩擦), 扣动摩擦后重力矩约0.9Nm, 反推mgl约1.0Nm
-float test_c =  1.0f;
+// 临时车辆标定值。交接文档给出静态保持法，电控实测后替换。
+float Pitch_Gravity_Mgl_Nm = 1.0f;
+// 由当前机构几何给出的相位，仍需用静态保持实验复核。
+static constexpr float PITCH_GRAVITY_PHASE_RAD = 0.16538f;
 extern float Sin_Single;
-
-// ===== 临时标定模式(测J/B/重力用, 测完删除) =====
-// Pitch_Calib_Enable = 1: pitch断开PID闭环, 直接输出恒力矩 Pitch_Calib_Torque(Nm)
-// Pitch_Calib_Record = 1: 以500Hz(2ms)记录最多1000点(2s)的pitch角速度/角度, 采满自动清0
-volatile uint8_t Pitch_Calib_Enable = 0;
-volatile float   Pitch_Calib_Torque = 0.5f;
-volatile uint8_t Pitch_Calib_Record = 0;
-uint16_t Pitch_Calib_Count = 0;
-#define PITCH_CALIB_LOG_SIZE 1000
-// 临时标定自动断力矩阈值: 炮管相对起始角转过该角度(度)或超过该时间(ms)就自动断力矩, 防撞限位
-#define PITCH_CALIB_STOP_ANGLE_DEG 5.0f
-#define PITCH_CALIB_STOP_TIME_MS   80
-float Pitch_Calib_ImuOmega_Log[PITCH_CALIB_LOG_SIZE];    // 外置IMU陀螺 pitch, rad/s
-float Pitch_Calib_ImuAngle_Log[PITCH_CALIB_LOG_SIZE];    // 外置IMU pitch, 度(与控制反馈同坐标)
-float Pitch_Calib_MotorOmega_Log[PITCH_CALIB_LOG_SIZE];  // 电机自身速度, rad/s
-// 自动停止用的状态: Enable==0 时每周期都会复位, 保证每次 0->1 都重新记录起始角
-uint8_t  Pitch_Calib_Was_Enable = 0;
-uint16_t Pitch_Calib_Elapsed_Ms = 0;
-float    Pitch_Calib_Start_Angle = 0.0f;
-// ===== 临时标定模式结束 =====
 
 //Roll MIT位置模式的 kp/kd 按误差连续插值(原在FOLD_KD_SWITCH_ANGLE处硬切换kp/kd, 到位后在阈值附近来回切换会抖)
 // err = 0 → NEAR档; err ≥ FOLD_KD_SWITCH_ANGLE → FAR档; 中间线性过渡
@@ -216,7 +225,7 @@ void Class_Gimbal::Output()
             Motor_Roll.Set_Target_Angle(ROLL_VERTICAL);
             Motor_Pitch.Set_Target_Angle(0.0f);
             Motor_Yaw.Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_ANGLE);
-            Motor_Yaw.Set_Target_Angle(YAW_MOUNT_OFFSET);
+            Motor_Yaw.Set_Target_Angle(Make_Yaw_Motor_Target(0.0f, Motor_Yaw.Get_Zero_Offset_Angle()));
             Motor_Yaw.Set_Transform_Target_Vel(0.0f);
             Motor_Yaw.Set_Transform_Target_Acc(0.0f);
             Motor_Pitch.Set_Transform_Target_Vel(0.0f);
@@ -236,7 +245,7 @@ void Class_Gimbal::Output()
            //控制方式
             Motor_Yaw.Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_ANGLE);
             Motor_Main_Yaw.Set_LK_Motor_Control_Method(LK_Motor_Control_Method_ANGLE);
-            Motor_Pitch.Set_DM_Motor_Control_Alg(DM_PID_Angle);
+            Motor_Pitch.Set_DM_Motor_Control_Alg(DM_PID_Torque_Tracking);
             
             //一次性回正
             if(main_yaw_aligned == 0){
@@ -251,14 +260,13 @@ void Class_Gimbal::Output()
             //对于大Yaw控制的突变点与优劣弧处理       0--2*PI
 
             Angle_Continuity_Process(&Target_Main_Yaw_Angle, Boardc_BMI.Get_Angle_Yaw());
-            Angle_Continuity_Process(&Target_Yaw_Angle, Motor_Yaw.Get_Zero_Offset_Angle());
 
             // 限制角度
             Math_Constrain(&Target_Pitch_Angle, Min_Pitch_Angle, Max_Pitch_Angle);
             Math_Constrain(&Target_Roll_Angle, Min_Roll_Angle, Max_Roll_Angle);
 
             // 设置目标角度    Motor_Yaw的角度是以偏置零点为原点，改Encoder_offset实现校准
-            Motor_Yaw.Set_Target_Angle(Target_Yaw_Angle + YAW_MOUNT_OFFSET);                        //可能可以加前馈
+            Motor_Yaw.Set_Target_Angle(Make_Yaw_Motor_Target(Target_Yaw_Angle, Motor_Yaw.Get_Zero_Offset_Angle()));                        //可能可以加前馈
             // Motor_Yaw.Set_Target_Angle(test_1);
             Motor_Pitch.Set_Target_Angle(Target_Pitch_Angle);
             Motor_Main_Yaw.Set_Target_Angle(Target_Main_Yaw_Angle);
@@ -285,7 +293,7 @@ void Class_Gimbal::Output()
         // {
         //     Motor_Main_Yaw.Set_LK_Motor_Control_Method(LK_Motor_Control_Method_ANGLE);
         //     Motor_Roll.Set_DM_Motor_Control_Method(DM_Motor_Control_Method_POSITION_OMEGA);
-        //     Motor_Pitch.Set_DM_Motor_Control_Alg(DM_PID_Angle);
+        //     Motor_Pitch.Set_DM_Motor_Control_Alg(DM_PID_Torque_Tracking);
         //     Target_Roll_Angle = ROLL_VERTICAL + FOLD_ROLL;      //折叠目标角, 见第3条
 
         //     // crt_gimbal.cpp FOLD 分支里，Set_Target_Angle 之前加
@@ -309,7 +317,7 @@ void Class_Gimbal::Output()
             Motor_Main_Yaw.Set_LK_Motor_Control_Method(LK_Motor_Control_Method_ANGLE);
             Motor_Roll.Set_DM_Motor_Control_Method(DM_Motor_Control_Method_MIT_POSITION);
             Motor_Roll.Set_Target_Omega(0.0f);
-            Motor_Pitch.Set_DM_Motor_Control_Alg(DM_PID_Angle);
+            Motor_Pitch.Set_DM_Motor_Control_Alg(DM_PID_Torque_Tracking);
 
             //折叠时小Yaw不参与折叠动作: 保持进入折叠时的角度, 并清掉上位机残留的速度/加速度前馈
             Motor_Yaw.Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_ANGLE);
@@ -318,10 +326,9 @@ void Class_Gimbal::Output()
             Motor_Pitch.Set_Transform_Target_Vel(0.0f);         //折叠时不带自瞄残留的速度前馈
             Motor_Pitch.Set_Transform_Target_Acc(0.0f);
             Target_Yaw_Angle = tmp_Target_Angle;
-            Angle_Continuity_Process(&Target_Yaw_Angle, Motor_Yaw.Get_Zero_Offset_Angle());
             //折叠时小Yaw在正前基础上偏5°, 且要等它先转到这个避让角(见下面fold_step判据)再折Roll
             // Motor_Yaw.Set_Target_Angle(Target_Yaw_Angle + YAW_MOUNT_OFFSET - 10.0f);
-            Motor_Yaw.Set_Target_Angle(Target_Yaw_Angle + YAW_MOUNT_OFFSET);
+            Motor_Yaw.Set_Target_Angle(Make_Yaw_Motor_Target(Target_Yaw_Angle, Motor_Yaw.Get_Zero_Offset_Angle()));
             //折叠准备(上位机Fold_Cmd或遥控手势触发都走这里): 先让大Yaw回正+小Yaw转到避让角, 到位后再折Roll
             //原条件: if((MiniPC->Get_Gimbal_Fold_Cmd() == 1) && (fold_step == 0))  只认上位机指令, 遥控手势折叠会跳步
             if(fold_step == 0)
@@ -417,14 +424,13 @@ void Class_Gimbal::Output()
                 
                 Motor_Yaw.Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_ANGLE);
                 Motor_Main_Yaw.Set_LK_Motor_Control_Method(LK_Motor_Control_Method_ANGLE);
-                Motor_Pitch.Set_DM_Motor_Control_Alg(DM_PID_Angle);
+                Motor_Pitch.Set_DM_Motor_Control_Alg(DM_PID_Torque_Tracking);
             }
 
             if(camera_switch_status == 1){          //正在转动大Yaw
-                Angle_Continuity_Process(&Target_Yaw_Angle, Motor_Yaw.Get_Zero_Offset_Angle());
                 Angle_Continuity_Process(&Target_Main_Yaw_Angle, Boardc_BMI.Get_Angle_Yaw());
 
-                Motor_Yaw.Set_Target_Angle(Target_Yaw_Angle+YAW_MOUNT_OFFSET);                       //可能可以加前馈
+                Motor_Yaw.Set_Target_Angle(Make_Yaw_Motor_Target(Target_Yaw_Angle, Motor_Yaw.Get_Zero_Offset_Angle()));                       //可能可以加前馈
                 Motor_Pitch.Set_Target_Angle(Target_Pitch_Angle);
                 Motor_Main_Yaw.Set_Target_Angle(Target_Main_Yaw_Angle);
 
@@ -478,7 +484,7 @@ void Class_Gimbal::Output()
             if (MiniPC->Get_mode() == 1 || MiniPC->Get_mode() == 2 || MiniPC->Get_mode() == 3)
             { // 当进入巡航或者目标丢失时，进入巡航状态
                 Motor_Yaw.Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_ANGLE);
-                Motor_Pitch.Set_DM_Motor_Control_Alg(DM_PID_Angle);
+                Motor_Pitch.Set_DM_Motor_Control_Alg(DM_PID_Torque_Tracking);
 
                 float MiniPC_Target_Yaw = MiniPC->Get_Rx_Yaw_Angle();
                 float MiniPC_Target_Pitch = MiniPC->Get_Rx_Pitch_Angle();
@@ -514,17 +520,18 @@ void Class_Gimbal::Output()
                 Math_Constrain(&Target_Yaw_Angle, -LIMIT_YAW_ANGLE, LIMIT_YAW_ANGLE);
                 Math_Constrain(&Target_Pitch_Angle, Min_Pitch_Angle, Max_Pitch_Angle);
 
-                //先把平台角换算到与反馈同一坐标系(编码器系), 再做连续性处理, 才会走最近的一侧
-                float Target_Yaw_Encoder = Target_Yaw_Angle ;
-                Angle_Continuity_Process(&Target_Yaw_Encoder, Motor_Yaw.Get_Zero_Offset_Angle());
-
-                //Motor_Yaw.Set_Target_Angle(Target_Yaw_Angle + YAW_MOUNT_OFFSET);
-                //Motor_Yaw.Set_Target_Angle(Target_Yaw_Angle);
-                Motor_Yaw.Set_Target_Angle(Target_Yaw_Encoder);
+                //先把炮管坐标换到电机坐标，再做连续性处理，避免跨 ±180° 时走长弧。
+                Motor_Yaw.Set_Target_Angle(Make_Yaw_Motor_Target(Target_Yaw_Angle, Motor_Yaw.Get_Zero_Offset_Angle()));
                 Motor_Pitch.Set_Target_Angle(Target_Pitch_Angle);
 
-                Motor_Yaw.Set_Transform_Target_Vel(MiniPC->Get_yaw_vel() / 57.3f);
-                Motor_Yaw.Set_Transform_Target_Acc(MiniPC->Get_yaw_acc() / 57.3f);
+                // 视觉给的是世界系角速度/角加速度。小Yaw只负责相对大Yaw
+                // 平台的分量，因此必须减去大Yaw的当前运动。
+                const float main_yaw_omega_deg_s = Motor_Main_Yaw.Get_Transform_Omega() * GIMBAL_RAD_TO_DEG;
+                const float main_yaw_acc_deg_s2 = Main_Yaw_Accel_Rad_S2 * GIMBAL_RAD_TO_DEG;
+                const float local_yaw_vel_deg_s = MiniPC->Get_yaw_vel() - main_yaw_omega_deg_s;
+                const float local_yaw_acc_deg_s2 = MiniPC->Get_yaw_acc() - main_yaw_acc_deg_s2;
+                Motor_Yaw.Set_Transform_Target_Vel(local_yaw_vel_deg_s / GIMBAL_RAD_TO_DEG);
+                Motor_Yaw.Set_Transform_Target_Acc(local_yaw_acc_deg_s2 / GIMBAL_RAD_TO_DEG);
                 Motor_Pitch.Set_Transform_Target_Vel(MiniPC->Get_pitch_vel() / 57.3f);
                 Motor_Pitch.Set_Transform_Target_Acc(MiniPC->Get_pitch_acc() / 57.3f);
 
@@ -570,11 +577,10 @@ void Class_Gimbal::Output()
                 Target_Pitch_Angle = PITCH_AMPLITUDE * sinf(2.0f * PI * PITCH_FREQ * t + phi0_pitch) + PITCH_OFFSET;
 
                 Motor_Yaw.Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_ANGLE);
-                Motor_Pitch.Set_DM_Motor_Control_Alg(DM_PID_Angle);
-                Angle_Continuity_Process(&Target_Yaw_Angle, Motor_Yaw.Get_Zero_Offset_Angle());
+                Motor_Pitch.Set_DM_Motor_Control_Alg(DM_PID_Torque_Tracking);
                 Math_Constrain(&Target_Yaw_Angle, -LIMIT_YAW_ANGLE, LIMIT_YAW_ANGLE);
                 Math_Constrain(&Target_Pitch_Angle, Min_Pitch_Angle, Max_Pitch_Angle);
-                Motor_Yaw.Set_Target_Angle(Target_Yaw_Angle+YAW_MOUNT_OFFSET);
+                Motor_Yaw.Set_Target_Angle(Make_Yaw_Motor_Target(Target_Yaw_Angle, Motor_Yaw.Get_Zero_Offset_Angle()));
                 Motor_Pitch.Set_Target_Angle(Target_Pitch_Angle);
                 Motor_Yaw.Set_Transform_Target_Vel(0.0f);
                 Motor_Yaw.Set_Transform_Target_Acc(0.0f);
@@ -588,21 +594,20 @@ void Class_Gimbal::Output()
        else if ((Get_Gimbal_Control_Type() == Gimbal_Control_Type_MINIPC) && (MiniPC->Get_MiniPC_Status() == MiniPC_Status_DISABLE))
         {
             Motor_Yaw.Set_DJI_Motor_Control_Method(DJI_Motor_Control_Method_ANGLE);
-            Motor_Pitch.Set_DM_Motor_Control_Alg(DM_PID_Angle);
+            Motor_Pitch.Set_DM_Motor_Control_Alg(DM_PID_Torque_Tracking);
             Motor_Main_Yaw.Set_LK_Motor_Control_Method(LK_Motor_Control_Method_ANGLE);
 
             Target_Yaw_Angle      = pre_yaw_angle;
             Target_Pitch_Angle    = pre_pitch_angle;
             Target_Main_Yaw_Angle = pre_main_yaw_angle;
             Angle_Continuity_Process(&Target_Main_Yaw_Angle, Boardc_BMI.Get_Angle_Yaw());
-            Angle_Continuity_Process(&Target_Yaw_Angle, Motor_Yaw.Get_Zero_Offset_Angle());
 
             // 限制角度
             Math_Constrain(&Target_Yaw_Angle,-LIMIT_YAW_ANGLE, LIMIT_YAW_ANGLE);            
             Math_Constrain(&Target_Pitch_Angle, Min_Pitch_Angle, Max_Pitch_Angle);
 
             // 设置目标角度
-            Motor_Yaw.Set_Target_Angle(Target_Yaw_Angle+YAW_MOUNT_OFFSET);
+            Motor_Yaw.Set_Target_Angle(Make_Yaw_Motor_Target(Target_Yaw_Angle, Motor_Yaw.Get_Zero_Offset_Angle()));
             Motor_Pitch.Set_Target_Angle(Target_Pitch_Angle);
             Motor_Main_Yaw.Set_Target_Angle(Target_Main_Yaw_Angle);
 
@@ -643,6 +648,8 @@ void Class_Gimbal::Gimbal_Disable()
     Motor_Main_Yaw.PID_Angle.Set_Integral_Error(0.0f);
     Motor_Main_Yaw.PID_Omega.Set_Integral_Error(0.0f);
     Motor_Main_Yaw.PID_Torque.Set_Integral_Error(0.0f);
+    Motor_Yaw.Reset_Torque_Tracking_Integral();
+    Motor_Pitch.Reset_Torque_Tracking_Integral();
 
     Motor_Yaw.Set_Target_Torque(0.0f);
     Motor_Pitch.Set_Target_Torque(0.0f);
@@ -661,10 +668,10 @@ void Class_Gimbal::TIM_Calculate_PeriodElapsedCallback()
 {
     if (Get_Gimbal_Control_Type() == Gimbal_Control_Type_FOLD)
     {
-        Motor_Yaw.PID_Omega.Init(1000.0f, 500.0f, 0.0f, 0.0f, Motor_Yaw.Get_Output_Max(), Motor_Yaw.Get_Output_Max());
+        Motor_Yaw.PID_Omega.Init(1000.0f, 500.0f, 0.0f, 0.0f, Motor_Yaw.Get_Output_Max(), Motor_Yaw.Get_Output_Max(), 0.0f, 0.0f, 0.0f, GIMBAL_CONTROL_PERIOD_S);
     }
     else{
-        Motor_Yaw.PID_Omega.Init(2000.0f, 500.0f, 0.0f, 0.0f, Motor_Yaw.Get_Output_Max(), Motor_Yaw.Get_Output_Max());
+        Motor_Yaw.PID_Omega.Init(2000.0f, 500.0f, 0.0f, 0.0f, Motor_Yaw.Get_Output_Max(), Motor_Yaw.Get_Output_Max(), 0.0f, 0.0f, 0.0f, GIMBAL_CONTROL_PERIOD_S);
     }
     External_IMU_Gyro_Yaw.Set_Now(External_IMU.Get_Gyro_Yaw());
     External_IMU_Gyro_Yaw.Recv_Adjust_PeriodElapsedCallback();              //滤除由于大Yaw转动带来的联动噪声
@@ -674,42 +681,39 @@ void Class_Gimbal::TIM_Calculate_PeriodElapsedCallback()
     // Motor_Yaw_Angle_Filter.Recv_Adjust_PeriodElapsedCallback();
 
     //数据传输更新        记得对方向
+    // 角度环使用度，速度环反馈保持 rad/s，避免把速度环增益整体放大 57.3 倍。
     Motor_Yaw.Set_Transform_Omega(External_IMU_Gyro_Yaw.Get_Out());
     Motor_Yaw.Set_Transform_Angle(Motor_Yaw.Get_Zero_Offset_Angle());
 
-    Motor_Main_Yaw.Set_Transform_Omega(Boardc_BMI.Get_Gyro_Yaw());
+    const float main_yaw_omega_rad_s = Boardc_BMI.Get_Gyro_Yaw();
+    Motor_Main_Yaw.Set_Transform_Omega(main_yaw_omega_rad_s);
     Motor_Main_Yaw.Set_Transform_Angle(Boardc_BMI.Get_Angle_Yaw());
+    if (!Main_Yaw_Omega_Initialized)
+    {
+        Main_Yaw_Omega_Pre_Rad_S = main_yaw_omega_rad_s;
+        Main_Yaw_Accel_Rad_S2 = 0.0f;
+        Main_Yaw_Omega_Initialized = true;
+    }
+    else
+    {
+        const float raw_accel_rad_s2 = (main_yaw_omega_rad_s - Main_Yaw_Omega_Pre_Rad_S) / GIMBAL_CONTROL_PERIOD_S;
+        Main_Yaw_Accel_Rad_S2 += 0.386f * (raw_accel_rad_s2 - Main_Yaw_Accel_Rad_S2);
+        Main_Yaw_Omega_Pre_Rad_S = main_yaw_omega_rad_s;
+    }
 
     //调试观测: 分别记录两种Pitch角度来源
-    Debug_Pitch_Encoder_Angle = (Motor_Pitch.Get_Now_Angle() - 5.37f) * 57.2958f;
+    Debug_Pitch_Encoder_Angle = (Motor_Pitch.Get_Now_Angle() - PITCH_ENCODER_ZERO_RAD) * GIMBAL_RAD_TO_DEG;
     Debug_Pitch_External_IMU_Angle = -External_IMU.Get_Angle_Pitch() + PITCH_IMU_OFFSET;
     //角速度统一换成°/s, 方便和外置IMU陀螺同轴对比
-    Debug_Pitch_Encoder_Omega = Motor_Pitch.Get_Now_Omega() * 57.2958f;
-    Debug_External_IMU_Gyro_Pitch = External_IMU.Get_Gyro_Pitch() * 57.2958f;
+    Debug_Pitch_Encoder_Omega = Motor_Pitch.Get_Now_Omega() * GIMBAL_RAD_TO_DEG;
+    Debug_External_IMU_Gyro_Pitch = External_IMU.Get_Gyro_Pitch() * GIMBAL_RAD_TO_DEG;
 
     //Pitch速度反馈: 用电机自带速度(无串口延迟), 一阶低通截止约50Hz抑制零速量化噪声
-    //alpha = dt/(dt+RC), dt=1ms, fc=50Hz -> RC=3.18ms -> alpha≈0.24
-    Pitch_Omega_LPF += 1.0f * (Motor_Pitch.Get_Now_Omega() - Pitch_Omega_LPF);
-    Debug_Pitch_Omega_Feedback = Pitch_Omega_LPF * 57.2958f;
+    //alpha = dt/(dt+RC), dt=2ms, fc=50Hz -> alpha≈0.386
+    Pitch_Omega_LPF += PITCH_OMEGA_LPF_ALPHA * (Motor_Pitch.Get_Now_Omega() - Pitch_Omega_LPF);
+    Debug_Pitch_Omega_Feedback = Pitch_Omega_LPF * GIMBAL_RAD_TO_DEG;
 //    Debug_Pitch_Target_Angle = Motor_Pitch.Get_Target_Angle();
     Debug_Pitch_Out_Torque = Motor_Pitch.Get_Output_Torque();
-
-    // ===== 临时标定记录(测完删除) =====
-    if (Pitch_Calib_Record)
-    {
-        if (Pitch_Calib_Count < PITCH_CALIB_LOG_SIZE)
-        {
-            Pitch_Calib_ImuOmega_Log[Pitch_Calib_Count] = External_IMU.Get_Gyro_Pitch();
-            Pitch_Calib_ImuAngle_Log[Pitch_Calib_Count] = -External_IMU.Get_Angle_Pitch() + PITCH_IMU_OFFSET;
-            Pitch_Calib_MotorOmega_Log[Pitch_Calib_Count] = Motor_Pitch.Get_Now_Omega();
-            Pitch_Calib_Count++;
-        }
-        else
-        {
-            Pitch_Calib_Record = 0;
-        }
-    }
-    // ===== 临时标定记录结束 =====
 
     if (Get_Gimbal_Control_Type() == Gimbal_Control_Type_FOLD)
     {
@@ -719,7 +723,7 @@ void Class_Gimbal::TIM_Calculate_PeriodElapsedCallback()
     Motor_Pitch.Set_Transform_Omega(Motor_Pitch.Get_Now_Omega());
     //折叠时IMU不可信, 用电机编码器; 但要保持和正常分支相同的"度"坐标,
     //否则PID的kp/ki(按度整定)作用在弧度上会小57倍, 表现就是"很软、到不了位"
-    Motor_Pitch.Set_Transform_Angle((Motor_Pitch.Get_Now_Angle() - 5.37f) * 57.2958f);
+    Motor_Pitch.Set_Transform_Angle((Motor_Pitch.Get_Now_Angle() - PITCH_ENCODER_ZERO_RAD) * GIMBAL_RAD_TO_DEG);
     }
     else
     {
@@ -753,61 +757,13 @@ void Class_Gimbal::TIM_Calculate_PeriodElapsedCallback()
 
     //PID输出
     Motor_Yaw.TIM_PID_PeriodElapsedCallback();
-    // ===== 临时标定: 自动开始记录 + 自动断力矩(测完删除) =====
-    // 只需设 Pitch_Calib_Torque 和 Pitch_Calib_Enable=1, 其余自动完成:
-    //   1) Enable 0->1 时自动清Count并开始记录
-    //   2) 炮管相对起始角转过 PITCH_CALIB_STOP_ANGLE_DEG 或超过 PITCH_CALIB_STOP_TIME_MS 自动把Enable清0断力矩
-    if (Pitch_Calib_Enable == 0)
-    {
-        // 未使能: 状态全部复位, 保证每次 0->1 都重新记录起始角
-        Pitch_Calib_Was_Enable = 0;
-        Pitch_Calib_Elapsed_Ms = 0;
-    }
-    else
-    {
-        float calib_angle = -External_IMU.Get_Angle_Pitch() + PITCH_IMU_OFFSET;
-        if (Pitch_Calib_Was_Enable == 0)
-        {
-            // 刚使能: 自动开始记录并记录起始角
-            Pitch_Calib_Was_Enable = 1;
-            Pitch_Calib_Count = 0;
-            Pitch_Calib_Record = 1;
-            Pitch_Calib_Start_Angle = calib_angle;
-            Pitch_Calib_Elapsed_Ms = 0;
-        }
-        else
-        {
-            Pitch_Calib_Elapsed_Ms += 2;      // 本回调2ms一次
-            if ((fabs(calib_angle - Pitch_Calib_Start_Angle) >= PITCH_CALIB_STOP_ANGLE_DEG) ||
-                (Pitch_Calib_Elapsed_Ms >= PITCH_CALIB_STOP_TIME_MS))
-            {
-                Pitch_Calib_Enable = 0; // 自动断力矩, 防撞限位
-                Pitch_Calib_Was_Enable = 0;
-                Pitch_Calib_Elapsed_Ms = 0;
-            }
-        }
-    }
-    // ===== 临时标定结束 =====
-    // ===== 临时标定: 把标定开关同步给pitch电机(测完删除) =====
-    Motor_Pitch.Calib_Enable = (Pitch_Calib_Enable != 0);
-    float calib_torque = Pitch_Calib_Torque;
-    Math_Constrain(&calib_torque, -2.0f, 2.0f);   // 标定限幅, 防止误设大值
-    Motor_Pitch.Calib_Torque = calib_torque;
-    // ===== 临时标定结束 =====
     Motor_Pitch.TIM_PID_PeriodElapsedCallback();
     Motor_Main_Yaw.TIM_Process_PeriodElapsedCallback();
     Motor_Roll.TIM_PID_PeriodElapsedCallback();
     Motor_Roll.TIM_Process_PeriodElapsedCallback();
-    // Pitch重力前馈: T_ff = C * cos(theta + phi)
-    // 角度统一由编码器原始弧度换算(与FOLD分支无关), 避免Transform_Angle在折叠时是弧度导致补偿变成常数
-    // ===== 临时标定: 不叠加重力前馈, 保证输出是纯恒力矩(测完删除) =====
-    if (Pitch_Calib_Enable)
-    {
-        Pitch_Compensite_Output = 0.0f;
-    }
-    // ===== 临时标定结束 =====
-    else if((Get_Gimbal_Control_Type() != Gimbal_Control_Type_DISABLE) && (Get_Gimbal_Control_Type() != Gimbal_Control_Type_FOLD)){
-        Pitch_Compensite_Output = test_c * cosf((Motor_Pitch.Get_Now_Angle() - 5.37f) + atan2f(9.718f, 58.285f));
+    // Pitch重力前馈由已标定的 mgl 参数提供。
+    if((Get_Gimbal_Control_Type() != Gimbal_Control_Type_DISABLE) && (Get_Gimbal_Control_Type() != Gimbal_Control_Type_FOLD)){
+        Pitch_Compensite_Output = Pitch_Gravity_Mgl_Nm * cosf((Motor_Pitch.Get_Now_Angle() - PITCH_ENCODER_ZERO_RAD) + PITCH_GRAVITY_PHASE_RAD);
         Motor_Pitch.Compensite_Out(Pitch_Compensite_Output);
     }
     else{

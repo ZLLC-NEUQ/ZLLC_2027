@@ -242,6 +242,8 @@ enum Enum_DM_Motor_Control_Alg : uint8_t
     DM_Motor_DISANLE = 0,
     DM_PID_Omega,
     DM_PID_Angle,
+    // 位置/速度误差直接在MCU侧合成为力矩，MIT帧仅下发力矩。
+    DM_PID_Torque_Tracking,
 };
 
 /**
@@ -272,6 +274,16 @@ public:
         C = __C;
     }
 
+    inline void Set_Torque_Tracking_Gains(float kp, float kd, float ki,
+                                          float integral_limit)
+    {
+        Torque_Tracking_Kp = kp;
+        Torque_Tracking_Kd = kd;
+        Torque_Tracking_Ki = ki;
+        Torque_Tracking_Integral_Limit = integral_limit;
+    }
+    inline void Reset_Torque_Tracking_Integral() { Torque_Tracking_Integral = 0.0f; }
+
     void Set_DM_Motor_Control_Method(Enum_DM_Motor_Control_Method method);
     inline void Set_DM_Motor_Control_Alg(Enum_DM_Motor_Control_Alg alg)
     {
@@ -287,10 +299,6 @@ public:
     void TIM_PID_PeriodElapsedCallback() override;
     void TIM_Process_PeriodElapsedCallback() override;
     void Compensite_Out(float Compensite_Value);
-
-    // 临时标定模式(测J/B/重力用, 测完删除): 置true时跳过双环PID, 直接输出恒力矩Calib_Torque(Nm)
-    bool Calib_Enable = false;
-    float Calib_Torque = 0.0f;
 
 protected:
     void Data_Process(uint8_t *Rx_Data) override;
@@ -318,6 +326,11 @@ protected:
     float Output_Angle = 0.0f;
     float Output_Omega = 0.0f;
     float Output_Torque = 0.0f;
+    float Torque_Tracking_Kp = 0.0f;
+    float Torque_Tracking_Kd = 0.0f;
+    float Torque_Tracking_Ki = 0.0f;
+    float Torque_Tracking_Integral = 0.0f;
+    float Torque_Tracking_Integral_Limit = 0.0f;
 };
 
 /* Exported variables --------------------------------------------------------*/

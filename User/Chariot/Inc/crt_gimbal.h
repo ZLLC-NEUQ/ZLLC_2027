@@ -32,10 +32,10 @@
 #define YAW_ENCODER_OFFSET  3400
 #define MAIN_YAW_ENCODER_OFFSET 2048
 //小Yaw编码器零点相对炮管轴线的机械偏置(度, 负值), 所有控制分支下发目标角时统一加上
-//实测: 炮管正前时 Now_Angle=300°, 换算 Get_Zero_Offset_Angle = 300+149.41-102.70-360 ≈ -13.3°
+//当前分支沿用的临时值为 -18.3°。旧记录曾得到 -13.3°，必须按本车实物重新复核。
 #define YAW_MOUNT_OFFSET (-18.3f)
 //Pitch反馈改用外置IMU时的零点偏置(度): 机械零位(编码器角≈0)时该值 = External_IMU.Get_Angle_Pitch()
-//标定: 车放水平台面, 遥控把pitch摆到编码器角≈0, 读 chariot.Gimbal.External_IMU.Get_Angle_Pitch() 填到这里
+//当前临时值为 -2.5°。车放水平面后把编码器摆到机械零位，读取外置IMU再替换。
 #define PITCH_IMU_OFFSET (-2.5f)
 //大Yaw遥控回正
  #define MAIN_YAW_ALIGN_ENCODER_ANGLE  (-18.0058655f)
@@ -355,6 +355,9 @@ protected:
 
     //内部变量 
     float Pitch_Omega_LPF = 0.0f;                   //Pitch速度反馈的一阶低通状态(rad/s)
+    float Main_Yaw_Omega_Pre_Rad_S = 0.0f;
+    float Main_Yaw_Accel_Rad_S2 = 0.0f;
+    bool Main_Yaw_Omega_Initialized = false;
 
     //读变量
 // ---------- 巡航正弦参数（常量）----------

@@ -916,27 +916,62 @@ void Class_Gimbal_Yaw_Motor_GM6020::TIM_PID_PeriodElapsedCallback()
         break;
     case DJI_Motor_Control_Method_ANGLE:
     {
-        PID_Angle.Set_Target(Class_DJI_Motor_GM6020::Target_Angle);
-        PID_Angle.Set_Now(Class_DJI_Motor_GM6020::Transform_Angle);
-        PID_Angle.TIM_Adjust_PeriodElapsedCallback();
-        //目标角速度前馈(与Pitch的DM电机一致): 位置环只修残差, 跟踪速度由上位机规划速度前馈给出
-        //非自瞄时Transform_Target_Vel被清0, 等价原逻辑; 单位与Transform_Omega一致(rad/s)
-        float Feedforward_Omega = Transform_Target_Vel;
-        Math_Constrain(&Feedforward_Omega, -8.0f, 8.0f);     //防止上位机速度异常
-        Class_DJI_Motor_GM6020::Target_Omega_Angle = PID_Angle.Get_Out() + Feedforward_Omega;
+        if (Torque_Tracking_Enable)
+        {
+            float position_error_deg = Class_DJI_Motor_GM6020::Target_Angle -
+                                       Class_DJI_Motor_GM6020::Transform_Angle;
+            while (position_error_deg > 180.0f) position_error_deg -= 360.0f;
+            while (position_error_deg < -180.0f) position_error_deg += 360.0f;
+            const float position_error_rad = position_error_deg / 57.295779513f;
+            const float velocity_error_rad_s = Transform_Target_Vel - Transform_Omega;
+            if (Torque_Tracking_Ki != 0.0f && fabsf(position_error_rad) < 0.35f)
+            {
+                Torque_Tracking_Integral += position_error_rad * 0.002f;
+                Math_Constrain(&Torque_Tracking_Integral,
+                               -Torque_Tracking_Integral_Limit,
+                               Torque_Tracking_Integral_Limit);
+            }
+            else if (fabsf(position_error_rad) >= 0.35f)
+            {
+                Torque_Tracking_Integral = 0.0f;
+            }
 
-        PID_Omega.Set_Target(Class_DJI_Motor_GM6020::Target_Omega_Angle);
-        PID_Omega.Set_Now(Class_DJI_Motor_GM6020::Transform_Omega);
-        PID_Omega.TIM_Adjust_PeriodElapsedCallback();
+            // 动力学项使用 SI 单位。库伦摩擦暂不叠加，避免 sign(omega) 在过零处造成阶跃。
+            float torque_command = J * Transform_Target_Acc + B * Transform_Target_Vel +
+                                   Mgl * arm_cos_f32(Class_DJI_Motor_GM6020::Transform_Angle / 57.295779513f) +
+                                   Torque_Tracking_Kp * position_error_rad +
+                                   Torque_Tracking_Kd * velocity_error_rad_s +
+                                   Torque_Tracking_Ki * Torque_Tracking_Integral;
+            // 6020 当前驱动接口的力矩换算仍需实测确认，先在电流输出端做硬限幅。
+            float limited_out = torque_command * 16384.0f / (3.0f * 0.741f);
+            Math_Constrain(&limited_out,
+                           -(float)Class_DJI_Motor_GM6020::Output_Max,
+                           (float)Class_DJI_Motor_GM6020::Output_Max);
+            Class_DJI_Motor_GM6020::Out = limited_out;
+        }
+        else
+        {
+            PID_Angle.Set_Target(Class_DJI_Motor_GM6020::Target_Angle);
+            PID_Angle.Set_Now(Class_DJI_Motor_GM6020::Transform_Angle);
+            PID_Angle.TIM_Adjust_PeriodElapsedCallback();
+            // 位置环输出是度/s，速度环和陀螺反馈使用 rad/s。
+            float Feedforward_Omega = Transform_Target_Vel;
+            Math_Constrain(&Feedforward_Omega, -8.0f, 8.0f);
+            Class_DJI_Motor_GM6020::Target_Omega_Angle = PID_Angle.Get_Out() / 57.295779513f + Feedforward_Omega;
 
-        float tmp_Torque = J * Transform_Target_Acc + B * Transform_Target_Vel +
-                           Mgl * arm_cos_f32(Class_DJI_Motor_GM6020::Transform_Angle / 57.3f) + C;
-        float limited_out = PID_Omega.Get_Out() +
-                            tmp_Torque * 16384.0f / (3.0f * 0.741f);
-        Math_Constrain(&limited_out,
-                       -(float)Class_DJI_Motor_GM6020::Output_Max,
-                       (float)Class_DJI_Motor_GM6020::Output_Max);
-        Class_DJI_Motor_GM6020::Out = limited_out;
+            PID_Omega.Set_Target(Class_DJI_Motor_GM6020::Target_Omega_Angle);
+            PID_Omega.Set_Now(Class_DJI_Motor_GM6020::Transform_Omega);
+            PID_Omega.TIM_Adjust_PeriodElapsedCallback();
+
+            float tmp_Torque = J * Transform_Target_Acc + B * Transform_Target_Vel +
+                               Mgl * arm_cos_f32(Class_DJI_Motor_GM6020::Transform_Angle / 57.295779513f);
+            float limited_out = PID_Omega.Get_Out() +
+                                tmp_Torque * 16384.0f / (3.0f * 0.741f);
+            Math_Constrain(&limited_out,
+                           -(float)Class_DJI_Motor_GM6020::Output_Max,
+                           (float)Class_DJI_Motor_GM6020::Output_Max);
+            Class_DJI_Motor_GM6020::Out = limited_out;
+        }
     }
         break;
     case DJI_Motor_Control_Method_AGV_MODE:
